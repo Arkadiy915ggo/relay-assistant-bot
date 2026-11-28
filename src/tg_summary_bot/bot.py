@@ -26,7 +26,7 @@ from tg_summary_bot.assistant import ChatAssistant
 from tg_summary_bot.casino import (
     CASINO_STAKE, CasinoStake, CasinoTrigger, bot_request_casino_trigger, parse_casino_stake, slot_result,
 )
-from tg_summary_bot.config import Settings, load_settings
+from tg_summary_bot.config import DEFAULT_JOKE_MAX_SOURCE_AGE, Settings, load_settings
 from tg_summary_bot.image_recognizer import ImageRecognizer
 from tg_summary_bot.intent_router import (
     IntentRoute,
@@ -1439,6 +1439,7 @@ async def create_dispatcher(
             f"tracing_capture_content: `{tracing_status().capture_content}`\n"
             f"autonomous_jokes_enabled: `{settings.autonomous_jokes_enabled}`\n"
             f"autonomous_jokes_shadow_mode: `{settings.autonomous_jokes_shadow_mode}`\n"
+            f"joke_max_source_age: `{settings.joke_max_source_age}`\n"
             f"autonomous_jokes_run_interval: `{settings.autonomous_jokes_run_interval}`\n"
             f"autonomous_jokes_next_run_at: `{await store.get_autonomous_joke_next_run_at() or 'not scheduled'}`\n"
             f"autonomous_jokes_max_jobs_per_run: `{settings.autonomous_jokes_max_jobs_per_run}`\n"
@@ -1718,9 +1719,10 @@ async def create_dispatcher(
 
         now = datetime.now(timezone.utc)
         since = now - period
+        joke_max_age = getattr(settings, "joke_max_source_age", DEFAULT_JOKE_MAX_SOURCE_AGE)
         snapshot_boundary = await store.get_eligible_snapshot_boundary(
             chat_id=message.chat.id,
-            since=since,
+            since=max(since, now - joke_max_age),
         )
         wait_message = await answer_logged(message, "Collecting messages and building summary...")
         use_memory = should_use_memory(period, chat_memory)
@@ -1817,7 +1819,9 @@ async def create_dispatcher(
             joke_section = "Лучшая шутка: отключено для этого чата."
         elif autonomous_enabled:
             selector_status = "autonomous_read_only"
-            job = await store.get_latest_autonomous_award(chat_id=message.chat.id, since=since)
+            job = await store.get_latest_autonomous_award(
+                chat_id=message.chat.id, since=max(since, datetime.now(timezone.utc) - joke_max_age),
+            )
             if job and job.winner_participant_name and job.winner_source_text is not None:
                 joke_section = render_best_joke_section(
                     winner_name=job.winner_participant_name,
@@ -1837,9 +1841,10 @@ async def create_dispatcher(
                         selection = await joke_selector.choose(
                             store,
                             chat_id=message.chat.id,
-                            since=since,
+                            since=max(since, datetime.now(timezone.utc) - joke_max_age),
                             boundary=snapshot_boundary,
                             exclude_message_id=exclude_message_id,
+                            max_source_age=joke_max_age,
                         )
                     finally:
                         await joke_selector.unload()
@@ -1851,6 +1856,7 @@ async def create_dispatcher(
                         award = await store.award_unique_joke(
                             chat_id=message.chat.id,
                             source_message_id=selection.winner.message_id,
+                            source_since=max(since, datetime.now(timezone.utc) - joke_max_age),
                         )
                     except Exception:  # noqa: BLE001
                         logging.exception("Joke award persistence failed chat_id=%s", message.chat.id)
@@ -1863,6 +1869,8 @@ async def create_dispatcher(
                                 winner_text=award.source_text,
                                 award_status=award.status,
                             )
+                        elif award.status == "ineligible":
+                            joke_section = render_best_joke_section()
             except Exception:  # noqa: BLE001
                 selector_status = "error"
                 logging.exception("Joke selection failed chat_id=%s", message.chat.id)

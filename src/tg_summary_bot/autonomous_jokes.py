@@ -81,7 +81,7 @@ class AutonomousJokeWorker:
                     await self.store.backfill_autonomous_joke_inbox(
                         allowed_chat_ids=self.settings.allowed_chat_ids,
                         disabled_chat_ids=self.settings.joke_awards_disabled_chat_ids,
-                        lookback=self.settings.autonomous_jokes_initial_lookback,
+                        lookback=min(self.settings.autonomous_jokes_initial_lookback, self.settings.joke_max_source_age),
                         start_after=self.start_after,
                     )
                     backfill_needed = False
@@ -95,6 +95,10 @@ class AutonomousJokeWorker:
             except TimeoutError:
                 pass
 
+    def _source_since(self, now: datetime) -> datetime:
+        cutoff = now - self.settings.joke_max_source_age
+        return max(cutoff, self.start_after.astimezone(timezone.utc)) if self.start_after is not None else cutoff
+
     async def tick(self) -> None:
         now = datetime.now(timezone.utc)
         if self.start_after is None:
@@ -107,10 +111,10 @@ class AutonomousJokeWorker:
         await self.store.plan_autonomous_joke_jobs(
             allowed_chat_ids=self.settings.allowed_chat_ids,
             disabled_chat_ids=self.settings.joke_awards_disabled_chat_ids,
-            start_after=self.start_after,
+            start_after=self._source_since(now),
             block_messages=self.settings.autonomous_jokes_block_messages,
             partial_min_messages=self.settings.autonomous_jokes_partial_min_messages,
-            max_block_age=self.settings.autonomous_jokes_max_block_age,
+            max_block_age=min(self.settings.autonomous_jokes_max_block_age, self.settings.joke_max_source_age / 2),
             now=now,
         )
         # Do not claim (or consume a model-failure attempt) while foreground work owns the GPU.
@@ -168,13 +172,15 @@ class AutonomousJokeWorker:
         self._run_jobs = 0
         claimed_ids: set[int] = set()
         for index in range(getattr(self.settings, "autonomous_jokes_max_jobs_per_run", 4)):
+            now = datetime.now(timezone.utc)
             job = await self.store.claim_due_joke_job(
                 worker_id=self.worker_id,
-                now=datetime.now(timezone.utc),
+                now=now,
                 lease_seconds=self.settings.autonomous_jokes_lease_seconds,
                 allowed_chat_ids=self.settings.allowed_chat_ids,
                 disabled_chat_ids=self.settings.joke_awards_disabled_chat_ids,
                 start_after=self.start_after,
+                source_since=self._source_since(now),
                 run_interval=(getattr(self.settings, "autonomous_jokes_run_interval", timedelta(hours=6))
                               if index == 0 else None),
                 exclude_job_ids=claimed_ids,
@@ -211,6 +217,11 @@ class AutonomousJokeWorker:
             lease_seconds=self.settings.autonomous_jokes_lease_seconds,
         ):
             return JokeSelection(False, None, "", valid=False, error="lost_lease")
+        # A candidate can age out during a long tournament or while waiting for the GPU.
+        since = self._source_since(datetime.now(timezone.utc)).isoformat()
+        candidates = [candidate for candidate in candidates if candidate.created_at >= since]
+        if not candidates:
+            return JokeSelection(False, None, "")
         self._session_calls += 1
         self._run_calls += 1
         started = time.monotonic()
@@ -230,7 +241,9 @@ class AutonomousJokeWorker:
         logging.info("Joke job started job_id=%s chat_id=%s attempt=%s messages=%s validation_failures=%s",
                      job.job_id, job.chat_id, job.attempt_count, job.message_count, job.validation_failures)
         try:
-            messages = await self.store.get_joke_job_messages(job.job_id)
+            messages = await self.store.get_joke_job_messages(
+                job.job_id, source_since=self._source_since(datetime.now(timezone.utc)),
+            )
             result = await self.selector.choose_messages(
                 messages,
                 select_batch=lambda candidates: self._select_batch(job, candidates),
@@ -278,6 +291,7 @@ class AutonomousJokeWorker:
                 job_id=job.job_id,
                 lease_token=job.lease_token,
                 source_message_id=result.winner.message_id if result.winner else None,
+                source_since=self._source_since(datetime.now(timezone.utc)),
                 shadow=self.settings.autonomous_jokes_shadow_mode,
                 announce=self.settings.autonomous_joke_announce,
                 bot_spin_decision=(
@@ -351,6 +365,11 @@ class AutonomousJokeWorker:
                         reason = "announcement_before_worker_start"
                 except (TypeError, ValueError):
                     reason = "announcement_missing_award_time"
+                if not reason and (
+                    not job.winner_source_created_at
+                    or job.winner_source_created_at < (now - self.settings.joke_max_source_age).isoformat()
+                ):
+                    reason = "announcement_source_expired"
                 if reason:
                     retired = await self.store.complete_joke_outbox(
                         outbox_id=outbox.outbox_id, lease_token=outbox.lease_token,

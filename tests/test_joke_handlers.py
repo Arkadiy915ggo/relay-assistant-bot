@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -148,9 +148,10 @@ async def make_dispatcher(
     summarizer: object,
     lock: RecordingLock,
     selector: FakeSelector,
+    **overrides: object,
 ) -> object:
     return await bot_module.create_dispatcher(
-        settings(),  # type: ignore[arg-type]
+        settings(**overrides),  # type: ignore[arg-type]
         store,  # type: ignore[arg-type]
         summarizer,  # type: ignore[arg-type]
         SimpleNamespace(),  # type: ignore[arg-type]
@@ -176,6 +177,35 @@ def handler(dispatcher: object, name: str):
 
 
 class JokeSummaryHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_summary_only_considers_fresh_jokes_in_either_mode(self) -> None:
+        for autonomous in (False, True):
+            with self.subTest(autonomous=autonomous):
+                store = FakeStore([])
+                store.get_messages_since = AsyncMock(wraps=store.get_messages_since)
+                store.get_eligible_snapshot_boundary = AsyncMock(wraps=store.get_eligible_snapshot_boundary)
+                store.get_latest_autonomous_award = AsyncMock(return_value=None)
+                events: list[str] = []
+                lock = RecordingLock(events)
+                selector = FakeSelector(events, lock, JokeSelectionResult("none"))
+                selector.choose = AsyncMock(wraps=selector.choose)
+                dispatcher = await make_dispatcher(
+                    store=store, summarizer=FakeSummarizer(events, lock), lock=lock, selector=selector,
+                    autonomous_jokes_enabled=autonomous, joke_max_source_age=timedelta(hours=36),
+                )
+                clock = SimpleNamespace(now=lambda tz: NOW)
+                with patch.object(bot_module, "datetime", clock):
+                    await handler(dispatcher, "summary_command")(FakeMessage("/summary 7d"), SimpleNamespace())
+
+                self.assertEqual(store.get_messages_since.await_args.kwargs["since"], NOW - timedelta(days=7))
+                cutoff = NOW - timedelta(hours=36)
+                self.assertEqual(store.get_eligible_snapshot_boundary.await_args.kwargs["since"], cutoff)
+                if autonomous:
+                    self.assertEqual(store.get_latest_autonomous_award.await_args.kwargs["since"], cutoff)
+                    selector.choose.assert_not_awaited()
+                else:
+                    self.assertEqual(selector.choose.await_args.kwargs["since"], cutoff)
+                    store.get_latest_autonomous_award.assert_not_awaited()
+
     async def test_summary_award_uses_canonical_source_and_separate_lock_phases(self) -> None:
         events: list[str] = []
         lock = RecordingLock(events)

@@ -486,10 +486,20 @@ leaderboard refreshes are sent only to currently allowed chats.
 
 With `AUTONOMOUS_JOKES_ENABLED=false` (the default), a successful `/summary` keeps the legacy manual
 selector and can award one verified joke. When enabled, a durable worker creates non-overlapping blocks
-of 50 eligible messages, or aged 5-49-message blocks after 3 days. Each block has zero or one winner
+of 50 eligible messages, or 5–49-message blocks after waiting up to 24 hours for more messages.
+Each block has zero or one winner
 worth `+10`; shadow mode records selections without changing balances or Telegram messages. Enabled
 `/summary` is read-only and renders an already committed autonomous result when available. `/compare`
 never selects jokes or changes balances.
+
+`JOKE_MAX_SOURCE_AGE=48h` limits candidates by the original message timestamp, not by when
+the job was queued. This is a rolling window: the worker skips all-stale jobs (including
+retries after restart) and judges only the fresh messages of mixed blocks. It does not reach
+further back when the chat is quiet. `/summary` uses the shorter of its requested period
+and this window for the joke section only; the summary itself still covers the requested period.
+`AUTONOMOUS_JOKES_MAX_BLOCK_AGE` is the wait before a partial block can run, not a freshness
+limit. The effective wait is capped at half of `JOKE_MAX_SOURCE_AGE` so partial blocks
+can be judged before their messages expire. `/stats` shows the configured source age.
 
 Before a selected winner can earn points, a separate qualification call checks only its
 visible text. It must identify wordplay, irony, absurdity, a punchline, or a comic comparison
@@ -508,8 +518,9 @@ up to `AUTONOMOUS_JOKES_MAX_JOBS_PER_RUN=4` ready jobs. The first nonempty run c
 after startup grace; empty queues and a busy GPU do not consume the interval. Admission
 is persisted atomically with the first job claim, so restarting does not reset it.
 Retries also wait for a scheduled run, even when their individual backoff has elapsed.
-Busy chats may accumulate a backlog at these conservative defaults; increase the job
-limit or shorten the run interval if faster processing is needed.
+Busy chats may accumulate a backlog at these conservative defaults; unprocessed messages
+age out rather than turning into old-joke awards. Increase the job limit or shorten the
+run interval if faster processing is needed.
 
 The autonomous judge accepts up to 50 candidates per prompt within the existing character
 budget: a short 50-message block needs one selection plus one qualification, rather than
@@ -538,8 +549,9 @@ retired as `skipped` with `announcement_expired`; **earned points and ledger row
 removed or awarded again**. Fresh notices take priority and are delivered before unrelated
 model selection work. Notices include the original award time in UTC, so delivery time is
 not presented as a new credit. Up to ten expired notices are retired per delivery pass,
-with at most one actual Telegram action per pass. A newly awarded aged-message block can
-still be announced: freshness is measured from award commitment, not source-message age.
+with at most one actual Telegram action per pass. A notice is also skipped as
+`announcement_source_expired` if the original joke is outside `JOKE_MAX_SOURCE_AGE`,
+even if the award itself was recent.
 Allowlisted/disabled-chat, shadow, activation and action-pause policies continue to apply;
 paused notices are assessed for expiry only when their delivery is enabled again. Existing
 pending notices use this policy after the bot restarts; no schema migration is needed.
@@ -547,7 +559,7 @@ pending notices use this policy after the bot restarts; no schema migration is n
 `AUTONOMOUS_JOKE_ANNOUNCE_BACKLOG=false` additionally prevents startup catch-up bursts:
 notices for awards committed **before the current worker started** are skipped as
 `announcement_before_worker_start`, even when they are less than 24 hours old. Awards
-committed after startup can be announced normally, including newly processed aged blocks.
+committed after startup can be announced normally if the source message is still fresh.
 The cutoff is per worker instance, independent of the durable first-activation boundary.
 Points, past awards, leaderboard updates and casino decisions are unchanged. Set backlog
 to true only when catch-up delivery is wanted; the age limit still applies. Chat/access,
@@ -574,7 +586,7 @@ startup grace, poll and lease intervals, optional `AUTONOMOUS_JOKE_JUDGE_MODEL`,
 `BOT_AUTO_CASINO_CHANCE`; `.env.example` documents all defaults and validation.
 
 Both `.env.example` and `.env.ollama.example` use 50-message blocks, a 5-message partial minimum,
-and a 3-day maximum age. Activation-point initialization and initial backfill are retried after
+and a 24-hour partial-block wait. Activation-point initialization and initial backfill are retried after
 transient storage errors; an unexpected worker task failure is reported in the bot log.
 
 Only new rows with explicit provenance can be candidates: incoming text, incoming captions, incoming

@@ -1434,6 +1434,7 @@ class MessageStore:
         chat_id: int,
         source_message_id: int,
         awarded_at: datetime | None = None,
+        source_since: datetime | None = None,
     ) -> JokeAwardResult:
         awarded_at = awarded_at or datetime.now(timezone.utc)
         if awarded_at.tzinfo is None:
@@ -1447,7 +1448,7 @@ class MessageStore:
                     await db.execute("BEGIN IMMEDIATE")
                     cursor = await db.execute(
                         """
-                        SELECT message_id, chat_id, sender_id, sender_name, text, origin, kind
+                        SELECT message_id, chat_id, sender_id, sender_name, text, origin, kind, created_at
                         FROM messages WHERE chat_id = ? AND message_id = ?
                         """,
                         (chat_id, source_message_id),
@@ -1459,7 +1460,10 @@ class MessageStore:
                         return JokeAwardResult(status="not_found")
                     origin = str(source["origin"])
                     kind = str(source["kind"])
-                    if not is_eligible_message_provenance(origin, kind):
+                    if not is_eligible_message_provenance(origin, kind) or (
+                        source_since is not None
+                        and str(source["created_at"]) < source_since.astimezone(timezone.utc).isoformat()
+                    ):
                         await db.rollback()
                         return JokeAwardResult(status="ineligible")
 
@@ -1717,7 +1721,11 @@ class MessageStore:
                 await db.commit()
         return created
 
-    async def get_joke_job_messages(self, job_id: int) -> list[StoredMessage]:
+    async def get_joke_job_messages(
+        self, job_id: int, *, source_since: datetime | None = None,
+    ) -> list[StoredMessage]:
+        since_clause = "AND m.created_at >= ?" if source_since is not None else ""
+        params = (job_id,) if source_since is None else (job_id, source_since.astimezone(timezone.utc).isoformat())
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
             db.row_factory = aiosqlite.Row
@@ -1729,9 +1737,10 @@ class MessageStore:
                 JOIN messages m ON m.chat_id = (SELECT chat_id FROM chat_joke_jobs WHERE job_id = ji.job_id)
                            AND m.message_id = ji.source_message_id
                 WHERE ji.job_id = ? AND ({eligible_message_provenance_sql(table_alias='m')})
+                  {since_clause}
                 ORDER BY ji.position ASC
                 """,
-                (job_id,),
+                params,
             )
             rows = await cursor.fetchall()
             await cursor.close()
@@ -1741,6 +1750,7 @@ class MessageStore:
         self, *, worker_id: str, now: datetime, lease_seconds: int,
         allowed_chat_ids: set[int] | None = None, disabled_chat_ids: set[int] | None = None,
         start_after: datetime | None = None,
+        source_since: datetime | None = None,
         run_interval: timedelta | None = None,
         exclude_job_ids: set[int] | None = None,
     ) -> JokeJob | None:
@@ -1778,6 +1788,16 @@ class MessageStore:
                         start_after = start_after.replace(tzinfo=timezone.utc)
                     excluded_clause += " AND created_at >= ?"
                     params.append(start_after.astimezone(timezone.utc).isoformat())
+                if source_since is not None:
+                    # A job's creation time does not tell us the age of its messages.
+                    excluded_clause += f""" AND EXISTS (
+                        SELECT 1 FROM chat_joke_job_items ji
+                        JOIN messages m ON m.chat_id = chat_joke_jobs.chat_id
+                                       AND m.message_id = ji.source_message_id
+                        WHERE ji.job_id = chat_joke_jobs.job_id AND m.created_at >= ?
+                          AND ({eligible_message_provenance_sql(table_alias='m')})
+                    )"""
+                    params.append(source_since.astimezone(timezone.utc).isoformat())
                 if exclude_job_ids:
                     placeholders = ",".join("?" for _ in exclude_job_ids)
                     excluded_clause += f" AND job_id NOT IN ({placeholders})"
@@ -1892,6 +1912,7 @@ class MessageStore:
         lease_token: str,
         source_message_id: int | None,
         awarded_at: datetime | None = None,
+        source_since: datetime | None = None,
         shadow: bool = False,
         announce: bool = True,
         bot_spin_decision: str | None = None,
@@ -1940,7 +1961,14 @@ class MessageStore:
                         )
                         source = await cursor.fetchone()
                         await cursor.close()
-                        if not source or not is_eligible_message_provenance(str(source["origin"]), str(source["kind"])):
+                        if (
+                            not source
+                            or not is_eligible_message_provenance(str(source["origin"]), str(source["kind"]))
+                            or (
+                                source_since is not None
+                                and str(source["created_at"]) < source_since.astimezone(timezone.utc).isoformat()
+                            )
+                        ):
                             await db.execute(
                                 """UPDATE chat_joke_jobs SET status='source_invalid', selector_status='source_invalid',
                                    completed_at=?, updated_at=?, lease_owner=NULL, lease_token=NULL, lease_until=NULL
