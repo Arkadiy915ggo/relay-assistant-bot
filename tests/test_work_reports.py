@@ -440,22 +440,24 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
 
 class ReporterTests(unittest.IsolatedAsyncioTestCase):
     async def test_oversized_notes_retry_original_source_then_render_final_report(self):
-        from tg_summary_bot.work_reports import WORK_NOTES_PROMPT, WORK_REPORT_PROMPT
+        from tg_summary_bot.work_reports import WORK_NOTES_PROMPT, WORK_REPORT_PROMPT, WORK_SHORT_PROMPT
         llm = SimpleNamespace(complete=AsyncMock(side_effect=[
             "x" * 1500, "Задача | проверить #1", "Решение | принято #1", "### Итог\nПроверить #1",
+            "- Проверить.",
         ]))
         message = SimpleNamespace(created_at="date", message_id=1, reply_to_message_id=None,
                                   sender_name="Name", text="SOURCE " * 200)
         result = await WorkReporter(llm, 1000).summarize([message])
         self.assertIn("### Итог", result)
         calls = llm.complete.call_args_list
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertEqual(calls[0].kwargs["system"], WORK_NOTES_PROMPT)
         self.assertEqual(calls[1].kwargs["system"], WORK_NOTES_PROMPT)
         original = calls[0].kwargs["user"].split("<source>\n")[1]
         self.assertEqual(original, calls[1].kwargs["user"].split("<source>\n")[1])
         self.assertIn("Предыдущая попытка", calls[1].kwargs["user"])
-        self.assertEqual(calls[-1].kwargs["system"], WORK_REPORT_PROMPT)
+        self.assertEqual(calls[-2].kwargs["system"], WORK_REPORT_PROMPT)
+        self.assertEqual(calls[-1].kwargs["system"], WORK_SHORT_PROMPT)
 
     async def test_persistent_oversize_is_bounded_and_never_returns_clipped_notes(self):
         llm = SimpleNamespace(complete=AsyncMock(return_value="x" * 18000))
@@ -466,8 +468,10 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(llm.complete.await_count, 2)
 
     async def test_many_chunks_converge_with_compact_notes(self):
-        from tg_summary_bot.work_reports import WORK_NOTES_PROMPT
+        from tg_summary_bot.work_reports import WORK_NOTES_PROMPT, WORK_SHORT_PROMPT
         async def complete(*, system, user):
+            if system == WORK_SHORT_PROMPT:
+                return "- Приняли решение."
             return "факт #1; " * 20 if system == WORK_NOTES_PROMPT else "### Итог\nРешение #1"
         llm = SimpleNamespace(complete=AsyncMock(side_effect=complete))
         message = SimpleNamespace(created_at="date", message_id=1, reply_to_message_id=None,
@@ -475,13 +479,15 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
         result = await WorkReporter(llm, 1000).summarize([message])
         self.assertIn("### Итог", result)
         # 13 original chunks -> 3 chunks of notes -> one final report.
-        self.assertEqual(llm.complete.await_count, 17)
+        self.assertEqual(llm.complete.await_count, 18)
         for call in llm.complete.call_args_list:
             source = call.kwargs["user"].split("<source>\n")[1].rsplit("\n</source>", 1)[0]
             self.assertLessEqual(len(source), 1000)
 
     async def test_topics_are_summarized_independently_with_deterministic_headings(self):
-        llm = SimpleNamespace(complete=AsyncMock(return_value="### Задачи\n- Проверить"))
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=[
+            *(["### Задачи\n- Проверить"] * 5), "- Проверить готовность.",
+        ]))
         messages = [StoredMessage(mid, 1, "supergroup", 7, "Name", text, NOW.isoformat(), None,
                                   "incoming", "text", thread, name)
                     for mid, text, thread, name in (
@@ -489,7 +495,7 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
                         (3, "ART_AGAIN", 10, "Art"), (4, "UNKNOWN_ONLY", None, None),
                         (5, "GENERAL_ONLY", 1, None), (6, "UNNAMED_ONLY", 30, None))]
         result = await WorkReporter(llm, 18000).summarize(messages)
-        self.assertEqual(llm.complete.await_count, 5)
+        self.assertEqual(llm.complete.await_count, 6)
         calls = [call.kwargs["user"] for call in llm.complete.call_args_list]
         self.assertIn("ART_ONLY", calls[0])
         self.assertIn("ART_AGAIN", calls[0])
@@ -498,19 +504,35 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("ART_ONLY", calls[1])
         for heading in ("## Art", "## Sound", "## Общий чат / тема не сохранена", "## General", "## Тема #30"):
             self.assertIn(heading.replace("#30", "\\#30"), result)
+            self.assertIn(heading.replace("#30", "\\#30"), calls[-1])
+        self.assertTrue(result.startswith("## Коротко\n\n- Проверить готовность.\n\n---\n\n## Подробный отчёт"))
 
     async def test_empty_topics_are_omitted_and_all_empty_has_one_summary(self):
-        from tg_summary_bot.work_reports import NO_WORK_FACTS
+        from tg_summary_bot.work_reports import EMPTY_REPORT, NO_WORK_FACTS
         messages = [StoredMessage(mid, 1, "supergroup", 7, "Name", "text", NOW.isoformat(), None,
                                   "incoming", "text", thread, name)
                     for mid, thread, name in ((1, 10, "Art"), (2, 20, "Sound"))]
-        llm = SimpleNamespace(complete=AsyncMock(side_effect=[NO_WORK_FACTS, "Краткий итог."]))
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=[NO_WORK_FACTS, "Краткий итог.", "- Главное."]))
         reporter = WorkReporter(llm, 18000)
         result = await reporter.summarize(messages)
         self.assertNotIn("## Art", result)
-        self.assertEqual(result, "## Sound\n\nКраткий итог.")
+        self.assertTrue(result.endswith("## Sound\n\nКраткий итог."))
         llm.complete = AsyncMock(return_value=NO_WORK_FACTS)
-        self.assertEqual(await reporter.summarize(messages), "За этот период рабочих фактов не обнаружено.")
+        result = await reporter.summarize(messages)
+        self.assertIn(f"## Коротко\n\n{EMPTY_REPORT}", result)
+        self.assertTrue(result.endswith(f"## Подробный отчёт\n\n{EMPTY_REPORT}"))
+        self.assertEqual(llm.complete.await_count, 2)
+
+    async def test_bad_short_summary_keeps_full_report_unchanged(self):
+        message = StoredMessage(1, 1, "supergroup", 7, "Name", "text", NOW.isoformat(), None,
+                                "incoming", "text", 10, "Art")
+        full = "Решение принято.\n\n### Задачи\n- Проверить #1."
+        for short in ("Не список.", "\n".join(["- Факт."] * 6), "- " + "x" * 500, TimeoutError()):
+            with self.subTest(short=short), self.assertLogs(level="WARNING"):
+                llm = SimpleNamespace(complete=AsyncMock(side_effect=[full, short]))
+                result = await WorkReporter(llm, 1000).summarize([message])
+                self.assertIn("Короткая выжимка недоступна.", result)
+                self.assertEqual(result.split("## Подробный отчёт\n\n", 1)[1], "## Art\n\n" + full)
 
     async def test_topic_names_from_service_events_reply_roots_and_general(self):
         from tg_summary_bot.bot import save_message_topic
@@ -601,13 +623,16 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.last_metadata["finish_reason"], "stop")
 
     async def test_chunk_and_merge_requests_are_bounded(self):
-        llm = SimpleNamespace(complete=AsyncMock(return_value="## Тема\n- Решение #1"))
+        from tg_summary_bot.work_reports import WORK_SHORT_PROMPT
+        async def complete(*, system, user):
+            return "- Решение принято." if system == WORK_SHORT_PROMPT else "## Тема\n- Решение #1"
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=complete))
         reporter = WorkReporter(llm, 1000)
         message = SimpleNamespace(created_at="date", message_id=1, reply_to_message_id=None,
                                   sender_name="Имя", text="x" * 3500)
         result = await reporter.summarize([message])
         self.assertIn("Тема", result)
-        self.assertEqual(llm.complete.await_count, 5)
+        self.assertEqual(llm.complete.await_count, 6)
         for call in llm.complete.call_args_list:
             self.assertLessEqual(len(call.kwargs["user"]), 1300)
             self.assertIn("нерабочие", call.kwargs["system"])

@@ -1341,6 +1341,10 @@ WORK_REPORT_OUTPUT_DIR=data/work_reports
   budget of 128 characters. Oversized notes get one retry from the original input;
   repeated violations fail with `notes_budget_exceeded`, preserving the checkpoint.
   Notes are never mechanically clipped. Only the final call produces the full report.
+- Each Markdown document starts with `Коротко`: up to five bullets and 500
+  characters on decisions, next steps and blockers. `Подробный отчёт` follows
+  in the original per-topic format. The short section is generated separately
+  from the detailed report; if that call fails, the detailed report is kept.
 - The exact Markdown is persisted in a SQLite outbox, saved atomically under
   `WORK_REPORT_OUTPUT_DIR/<chat_id>/work-report-<date>-<last-message-id>.md`, then
   uploaded as a document to that same chat. Bot permissions must allow documents.
