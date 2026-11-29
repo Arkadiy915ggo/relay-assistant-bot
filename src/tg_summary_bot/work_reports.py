@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -27,6 +27,7 @@ SHORT_MAX_POINTS = 5
 SHORT_MAX_CHARS = 500
 SHORT_TIMEOUT_SECONDS = 45
 EMPTY_REPORT = "За этот период рабочих фактов не обнаружено."
+SHORT_UNAVAILABLE = "Короткая выжимка недоступна. Подробный отчёт — ниже."
 
 WORK_REPORT_PROMPT = f"""
 Ты составляешь рабочий отчет по переписке. Пиши по-русски в Markdown.
@@ -162,7 +163,10 @@ class WorkReporter:
                             len(text), len(notes), budget, attempt + 1)
         raise WorkReportError("notes_budget_exceeded")
 
-    async def summarize(self, messages: list[StoredMessage]) -> str:
+    async def summarize(
+        self, messages: list[StoredMessage], *,
+        on_detailed: Callable[[str], Awaitable[None]] | None = None,
+    ) -> str:
         if not messages:
             raise ValueError("A work report requires messages")
         groups: dict[int | None, list[StoredMessage]] = {}
@@ -179,7 +183,15 @@ class WorkReporter:
                 continue
             sections.append(f"## {title}\n\n{body}")
         full = "\n\n".join(sections) if sections else EMPTY_REPORT
+        if on_detailed is not None:
+            # Make the finished report durable before the optional model call.
+            # Outer deadlines and shutdown cancellation must still propagate.
+            await on_detailed(self._document(full, SHORT_UNAVAILABLE if sections else EMPTY_REPORT))
         short = await self._short_summary(sections) if sections else EMPTY_REPORT
+        return self._document(full, short)
+
+    @staticmethod
+    def _document(full: str, short: str) -> str:
         return f"## Коротко\n\n{short}\n\n---\n\n## Подробный отчёт\n\n{full}"
 
     async def _short_summary(self, sections: list[str]) -> str:
@@ -198,7 +210,7 @@ class WorkReporter:
             return "\n".join(points)
         except Exception as exc:
             logging.warning("Work report short summary unavailable error_type=%s", type(exc).__name__)
-            return "Короткая выжимка недоступна. Подробный отчёт — ниже."
+            return SHORT_UNAVAILABLE
 
     async def _summarize_topic(self, messages: list[StoredMessage]) -> str:
         chunks = split_report_text(_render_messages(messages), self.chunk_chars)
@@ -305,6 +317,14 @@ class WorkReportStore:
         async with aiosqlite.connect(self.database_path, timeout=30) as db:
             await db.execute("INSERT INTO work_report_outbox (chat_id, report_day, end_id, markdown) VALUES (?, ?, ?, ?)",
                              (chat_id, day, end_id, markdown))
+            await db.commit()
+
+    async def update_overview(self, chat_id: int, end_id: int, markdown: str) -> None:
+        async with aiosqlite.connect(self.database_path, timeout=30) as db:
+            await db.execute("""
+                UPDATE work_report_outbox SET markdown = ?
+                WHERE chat_id = ? AND end_id = ? AND last_attempt IS NULL
+            """, (markdown, chat_id, end_id))
             await db.commit()
 
     async def pending(self, chat_id: int) -> dict | None:
@@ -418,20 +438,24 @@ class WorkReportWorker:
             logging.info("Work report document admitted chat_id=%s day=%s messages=%s first_id=%s last_id=%s provider=%s",
                          chat_id, report_day, len(messages), messages[0].message_id,
                          messages[-1].message_id, self.settings.work_report_provider)
+            header = (f"# Рабочий отчет — {report_day}\n\n"
+                      f"Чат: {chat_id}  \nСообщений: {len(messages)}  \n"
+                      f"Диапазон сообщений: #{messages[0].message_id} — #{messages[-1].message_id}\n\n"
+                      f"Период (UTC): {messages[0].created_at} — {messages[-1].created_at}\n\n")
+            end_id = max(m.message_id for m in messages)
+
+            async def persist_detailed(report: str) -> None:
+                await self.store.enqueue(chat_id, report_day, end_id, f"{header}{report}\n")
+
             if self.settings.work_report_provider == "ollama":
                 async with self.gpu_lock:
                     try:
-                        report = await self.reporter.summarize(messages)
+                        report = await self.reporter.summarize(messages, on_detailed=persist_detailed)
                     finally:
                         await self.reporter.llm.unload()
             else:
-                report = await self.reporter.summarize(messages)
-            markdown = (f"# Рабочий отчет — {report_day}\n\n"
-                         f"Чат: {chat_id}  \nСообщений: {len(messages)}  \n"
-                         f"Диапазон сообщений: #{messages[0].message_id} — #{messages[-1].message_id}\n\n"
-                        f"Период (UTC): {messages[0].created_at} — {messages[-1].created_at}\n\n"
-                        f"{report}\n")
-            await self.store.enqueue(chat_id, report_day, max(m.message_id for m in messages), markdown)
+                report = await self.reporter.summarize(messages, on_detailed=persist_detailed)
+            await self.store.update_overview(chat_id, end_id, f"{header}{report}\n")
             pending = await self.store.pending(chat_id)
         assert pending is not None
         retry_now = self.clock().astimezone(timezone.utc)

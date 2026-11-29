@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from aiogram.filters import CommandObject
 
 from tg_summary_bot.bot import create_dispatcher
 from tg_summary_bot.storage import MessageStore
-from tg_summary_bot.work_tasks import WorkTaskCreator
+from tg_summary_bot.work_tasks import WorkTaskCreator, WorkTaskResult, _history_context
 
 
 class WorkTaskTests(unittest.IsolatedAsyncioTestCase):
@@ -97,6 +98,35 @@ class WorkTaskTests(unittest.IsolatedAsyncioTestCase):
         path = self.root / "tasks" / "-1001" / "1.md"
         self.assertEqual(path.read_text(encoding="utf-8"), "# Задача №1\n\nОбновить README.\n")
 
+    async def test_search_matches_full_saved_text_and_centers_bounded_snippet(self):
+        text = "ß" * 1702 + " ТАЙМАУТ runner: доступ выдаст @anna. " + "z" * 2000
+        await self.save_message(-1001, 90, text)
+        await self.save_message(-1001, 91, "runner: только одно совпадение")
+        rows = await self.store.search_work_task_history(-1001, 100, ("таймаут", "runner"))
+        self.assertEqual([row[0] for row in rows], [90, 91])
+        self.assertLessEqual(len(rows[0][2]), 1600)
+        self.assertIn("ТАЙМАУТ runner: доступ выдаст @anna.", rows[0][2])
+        self.assertTrue(rows[0][2].startswith("…"))
+        self.assertTrue(rows[0][2].endswith("…"))
+
+    async def test_search_caps_recent_rows_and_results(self):
+        with sqlite3.connect(self.store.database_path) as db:
+            db.executemany("""
+                INSERT INTO messages (chat_id, message_id, chat_type, sender_name, text, created_at, origin, kind)
+                VALUES (-1001, ?, 'group', 'User', ?, ?, 'incoming', 'text')
+            """, [(mid, "old-only" if mid == 1 else "runner", datetime.now(timezone.utc).isoformat())
+                  for mid in range(1, 10002)])
+        self.assertEqual(await self.store.search_work_task_history(-1001, 10002, ("old-only",)), [])
+        rows = await self.store.search_work_task_history(-1001, 10002, ("runner",))
+        self.assertEqual(len(rows), 24)
+        self.assertEqual(rows[0][0], 10001)
+
+    def test_history_budget_does_not_cut_match_from_last_excerpt(self):
+        rows = [(mid, "User", "x" * 1500 + " MATCH") for mid in range(4)]
+        context = _history_context(rows)
+        self.assertEqual(len(context), 3)
+        self.assertTrue(all(row["text"].endswith("MATCH") for row in context))
+
     async def test_invalid_draft_only_retries_draft_and_does_not_log_its_content(self):
         self.llm.complete.side_effect = [
             '{"terms":[]}',
@@ -132,6 +162,86 @@ class WorkTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "upload_failed")
         self.assertTrue((self.root / "tasks" / "-1001" / "1.md").is_file())
         self.message.bot.pin_chat_message.assert_not_awaited()
+        self.assertEqual((await self.creator.create(self.message, "", "Обновить README")).status,
+                         "upload_uncertain")
+        self.message.reply_document.assert_awaited_once()
+
+    async def test_upload_record_retries_database_only_even_after_uncertain_commit(self):
+        self.llm.complete.return_value = '{"assignee":null,"body":"Обновить README."}'
+        record = self.store.set_work_task_upload
+        attempts = []
+
+        async def uncertain_commit(*args):
+            attempts.append(args)
+            await record(*args)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("uncertain commit")
+
+        with patch.object(self.store, "set_work_task_upload", side_effect=uncertain_commit), \
+             patch("tg_summary_bot.work_tasks.UPLOAD_RECORD_RETRY_DELAYS", (0, 0)), \
+             self.assertLogs(level="WARNING"):
+            result = await self.creator.create(self.message, "", "Обновить README")
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(attempts, [(-1001, 100, 200)] * 2)
+        self.assertEqual((await self.store.get_work_task(-1001, 100)).uploaded_message_id, 200)
+        await self.creator.create(self.message, "", "Обновить README")
+        self.message.reply_document.assert_awaited_once()
+
+    async def test_failed_upload_record_is_partial_and_restart_cannot_resend(self):
+        self.llm.complete.return_value = '{"assignee":null,"body":"Обновить README."}'
+        with patch.object(self.store, "set_work_task_upload", side_effect=sqlite3.OperationalError()) as record, \
+             patch("tg_summary_bot.work_tasks.UPLOAD_RECORD_RETRY_DELAYS", (0, 0)), \
+             self.assertLogs(level="WARNING"):
+            result = await self.creator.create(self.message, "", "Обновить README")
+        self.assertEqual((result.status, result.pinned), ("upload_record_failed", True))
+        self.assertEqual(record.await_count, 3)
+        row = await self.store.get_work_task(-1001, 100)
+        self.assertTrue(row.upload_attempted)
+        self.assertIsNone(row.uploaded_message_id)
+        reopened = MessageStore(self.store.database_path)
+        await reopened.init()
+        creator = WorkTaskCreator(reopened, self.llm, self.root / "tasks", self.lock)
+        self.assertEqual((await creator.create(self.message, "", "Обновить README")).status, "upload_uncertain")
+        self.message.reply_document.assert_awaited_once()
+        self.message.bot.pin_chat_message.assert_awaited_once()
+        self.llm.complete.assert_awaited_once()
+
+    async def test_upload_cancellation_propagates_and_prevents_resend(self):
+        self.llm.complete.return_value = '{"assignee":null,"body":"Обновить README."}'
+        self.message.reply_document.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.creator.create(self.message, "", "Обновить README")
+        self.assertEqual((await self.creator.create(self.message, "", "Обновить README")).status,
+                         "upload_uncertain")
+        self.message.reply_document.assert_awaited_once()
+
+    async def test_upload_claim_is_atomic_and_failed_claim_does_not_send(self):
+        await self.store.save_work_task(-1001, 100, None, "body")
+        with patch.object(self.store, "claim_work_task_upload", side_effect=sqlite3.OperationalError()), \
+             self.assertLogs(level="WARNING"):
+            result = await self.creator.create(self.message, "", "Обновить README")
+        self.assertEqual(result.status, "upload_not_started")
+        self.message.reply_document.assert_not_awaited()
+        claims = await asyncio.gather(*(self.store.claim_work_task_upload(-1001, 100) for _ in range(3)))
+        self.assertEqual(sum(claims), 1)
+
+    async def test_old_work_task_schema_migrates_without_resetting_uploads(self):
+        path = self.root / "old.sqlite"
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE chat_work_tasks (
+                    chat_id INTEGER NOT NULL, task_number INTEGER NOT NULL, request_id INTEGER NOT NULL,
+                    assignee TEXT, body TEXT NOT NULL, uploaded_message_id INTEGER,
+                    PRIMARY KEY(chat_id, task_number), UNIQUE(chat_id, request_id));
+                INSERT INTO chat_work_tasks VALUES(-1001, 1, 100, NULL, 'saved body', 200);
+                INSERT INTO chat_work_tasks VALUES(-1001, 2, 101, NULL, 'unsent body', NULL);
+            """)
+        store = MessageStore(path)
+        await store.init()
+        await store.init()
+        self.assertEqual((await store.get_work_task(-1001, 100)).uploaded_message_id, 200)
+        self.assertFalse(await store.claim_work_task_upload(-1001, 100))
+        self.assertTrue(await store.claim_work_task_upload(-1001, 101))
 
     async def test_invalid_model_output_does_not_allocate_number(self):
         self.llm.complete.return_value = '{"assignee":null,"body":""}'
@@ -175,3 +285,11 @@ class WorkTaskTests(unittest.IsolatedAsyncioTestCase):
         settings.work_task_chat_ids = {-1001}
         await handler(self.message, command)
         creator.create.assert_awaited_once_with(self.message, "", "Исправить синхронизацию")
+        for pinned in (True, False):
+            creator.create.return_value = WorkTaskResult(1, "upload_record_failed", pinned=pinned)
+            with patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock) as reply:
+                await handler(self.message, command)
+            text = reply.await_args.args[1]
+            self.assertIn("Не удалось сохранить ID", text)
+            self.assertIn("Повторная отправка", text)
+            self.assertIn("и закреплена" if pinned else "не закреплена", text)

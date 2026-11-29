@@ -1344,7 +1344,9 @@ WORK_REPORT_OUTPUT_DIR=data/work_reports
 - Each Markdown document starts with `Коротко`: up to five bullets and 500
   characters on decisions, next steps and blockers. `Подробный отчёт` follows
   in the original per-topic format. The short section is generated separately
-  from the detailed report; if that call fails, the detailed report is kept.
+  from the detailed report. The complete detailed report is checkpointed in the
+  outbox before the optional overview call; an overview timeout or shutdown
+  preserves it for delivery on the next worker pass, including on the same day.
 - The exact Markdown is persisted in a SQLite outbox, saved atomically under
   `WORK_REPORT_OUTPUT_DIR/<chat_id>/work-report-<date>-<last-message-id>.md`, then
   uploaded as a document to that same chat. Bot permissions must allow documents.
@@ -1399,7 +1401,9 @@ Examples:
 
 If the command asks for chat history, the bot searches by topic terms in up to
 10,000 recent saved messages from this chat (across its topics). It cannot read
-messages absent from its database. Tasks reuse `WORK_REPORT_PROVIDER` and
+messages absent from its database. Search scores the full saved message, then
+returns bounded excerpts around matches, including matches late in long messages.
+Tasks reuse `WORK_REPORT_PROVIDER` and
 `WORK_REPORT_MODEL`, including the provider's default model when the latter is
 blank. Tasks still have a separate output limit and can run with automatic
 reports disabled.
@@ -1414,6 +1418,13 @@ to pin that document without a notification. The bot needs permission to send
 documents and pin messages. If sending or pinning fails, the local file is kept
 and the bot reports the failure; there is no background retry. Protect the
 database and task output directory, which contain work information.
+
+Before uploading a task the bot durably records the attempt. Once Telegram
+returns a message ID, recording that ID in SQLite is retried up to three times
+without resending the file. If all writes fail, the bot reports partial success
+and still tries to pin the known message. Replaying the same command message
+after an uncertain upload/DB outcome does not resend the document, even after a
+restart; check the chat manually. Sending a new command creates a new task.
 
 ### OpenCode Go endpoint
 

@@ -40,6 +40,7 @@ class StoredWorkTask:
     assignee: str | None
     body: str
     uploaded_message_id: int | None
+    upload_attempted: bool = False
 
 
 def participant_key(sender_id: int | None, sender_name: str) -> str:
@@ -315,6 +316,8 @@ class MessageStore:
                     UNIQUE (chat_id, request_id)
                 )
             """)
+            await self._ensure_column(db, table="chat_work_tasks", column="upload_attempted",
+                                      definition="INTEGER NOT NULL DEFAULT 0")
             await db.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS messages (
@@ -1301,6 +1304,7 @@ class MessageStore:
     async def search_work_task_history(
         self, chat_id: int, before_id: int, terms: tuple[str, ...],
     ) -> list[tuple[int, str, str]]:
+        terms = tuple(dict.fromkeys(term.casefold() for term in terms if term))
         if not terms:
             return []
 
@@ -1308,21 +1312,37 @@ class MessageStore:
             text = text.casefold()
             return sum(term in text for term in terms)
 
+        def excerpt(text: str) -> str:
+            folded = text.casefold()
+            hit = min((position for term in terms if (position := folded.find(term)) >= 0), default=0)
+            # Case folding can expand characters (e.g. ß), so map back to the
+            # original text before centering a bounded snippet on the first hit.
+            offset = 0
+            index = 0
+            for index, char in enumerate(text):
+                offset += len(char.casefold())
+                if offset > hit:
+                    break
+            width = 1598  # Leave room for up to two omission markers.
+            start = min(max(0, index - 200), max(0, len(text) - width))
+            end = start + width
+            return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
             await db.create_function("work_task_relevance", 1, relevance, deterministic=True)
+            await db.create_function("work_task_excerpt", 1, excerpt, deterministic=True)
             async with db.execute("""
                 WITH recent AS (
-                    SELECT message_id, substr(sender_name, 1, 100) AS sender,
-                           substr(text, 1, 1600) AS excerpt
+                    SELECT message_id, substr(sender_name, 1, 100) AS sender, text
                     FROM messages
                     WHERE chat_id = ? AND message_id < ? AND origin IN ('incoming', 'legacy')
                     ORDER BY message_id DESC
                     LIMIT 10000
                 )
-                SELECT message_id, sender, excerpt FROM recent
-                WHERE work_task_relevance(excerpt) > 0
-                ORDER BY work_task_relevance(excerpt) DESC, message_id DESC
+                SELECT message_id, sender, work_task_excerpt(text) FROM recent
+                WHERE work_task_relevance(text) > 0
+                ORDER BY work_task_relevance(text) DESC, message_id DESC
                 LIMIT 24
             """, (chat_id, before_id)) as cursor:
                 return await cursor.fetchall()
@@ -1331,11 +1351,11 @@ class MessageStore:
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
             async with db.execute("""
-                SELECT task_number, assignee, body, uploaded_message_id
+                SELECT task_number, assignee, body, uploaded_message_id, upload_attempted
                 FROM chat_work_tasks WHERE chat_id = ? AND request_id = ?
             """, (chat_id, request_id)) as cursor:
                 row = await cursor.fetchone()
-        return StoredWorkTask(*row) if row else None
+        return StoredWorkTask(*row[:4], upload_attempted=bool(row[4])) if row else None
 
     async def save_work_task(
         self, chat_id: int, request_id: int, assignee: str | None, body: str,
@@ -1354,13 +1374,27 @@ class MessageStore:
         assert task is not None
         return task
 
+    async def claim_work_task_upload(self, chat_id: int, request_id: int) -> bool:
+        async with aiosqlite.connect(self.database_path) as db:
+            await self._prepare_connection(db)
+            cursor = await db.execute("""
+                UPDATE chat_work_tasks SET upload_attempted = 1
+                WHERE chat_id = ? AND request_id = ?
+                    AND uploaded_message_id IS NULL AND upload_attempted = 0
+            """, (chat_id, request_id))
+            await db.commit()
+            return cursor.rowcount == 1
+
     async def set_work_task_upload(self, chat_id: int, request_id: int, message_id: int) -> None:
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
-            await db.execute("""
-                UPDATE chat_work_tasks SET uploaded_message_id = ?
+            cursor = await db.execute("""
+                UPDATE chat_work_tasks SET uploaded_message_id = ?, upload_attempted = 1
                 WHERE chat_id = ? AND request_id = ?
-            """, (message_id, chat_id, request_id))
+                    AND (uploaded_message_id IS NULL OR uploaded_message_id = ?)
+            """, (message_id, chat_id, request_id, message_id))
+            if cursor.rowcount != 1:
+                raise RuntimeError("work_task_upload_record_conflict")
             await db.commit()
 
     async def get_messages_since(

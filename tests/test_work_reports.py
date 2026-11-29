@@ -47,8 +47,13 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.worker.store.init()
 
     def make_worker(self, **changes):
+        async def summarize(messages, *, on_detailed):
+            report = await self.reporter.summarize(messages)
+            await on_detailed(report)
+            return report
+        reporter = SimpleNamespace(summarize=summarize, llm=self.reporter.llm)
         return WorkReportWorker(settings=settings(work_report_output_dir=self.root / "reports", **changes),
-                                store=self.store, reporter=self.reporter, bot=self.bot, gpu_lock=self.lock,
+                                store=self.store, reporter=reporter, bot=self.bot, gpu_lock=self.lock,
                                 clock=self.clock)
 
     async def tick(self, now):
@@ -413,6 +418,80 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(NOW)
         self.assertEqual((await self.worker.store.state(1, NOW))["cursor_id"], 0)
         self.assertEqual(self.bot.send_document.call_args.kwargs["chat_id"], 2)
+
+    async def test_outer_deadline_during_overview_keeps_report_for_same_day_retry(self):
+        from tg_summary_bot.work_reports import WORK_SHORT_PROMPT
+        for mid in (1, 2):
+            await self.save(mid)
+        short_started = asyncio.Event()
+
+        async def complete(*, system, user):
+            if system == WORK_SHORT_PROMPT:
+                pending = await self.worker.store.pending(1)
+                self.assertIn("СОХРАНЁННЫЙ ОТЧЁТ", pending["markdown"])
+                short_started.set()
+                await asyncio.Event().wait()
+            return "СОХРАНЁННЫЙ ОТЧЁТ"
+
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=complete), unload=AsyncMock())
+        self.worker = self.make_worker(work_report_timeout_seconds=0.5, work_report_provider="ollama")
+        self.worker.reporter = WorkReporter(llm, 1000)
+        with self.assertLogs(level="WARNING"):
+            await self.tick(NOW)
+        self.assertTrue(short_started.is_set())
+        pending = await self.worker.store.pending(1)
+        self.assertIn("СОХРАНЁННЫЙ ОТЧЁТ", pending["markdown"])
+        self.assertIsNone(pending["last_attempt"])
+        self.assertEqual((await self.worker.store.state(1, NOW))["cursor_id"], 0)
+        self.bot.send_document.assert_not_awaited()
+        llm.unload.assert_awaited_once()
+        self.assertFalse(self.lock.locked())
+
+        self.worker = self.make_worker()  # Simulate a restart on the same day.
+        await self.tick(NOW + timedelta(minutes=1))
+        self.bot.send_document.assert_awaited_once()
+        self.reporter.summarize.assert_not_awaited()
+        self.assertEqual(llm.complete.await_count, 2)
+        self.assertEqual((await self.worker.store.state(1, NOW))["cursor_id"], 2)
+        path = self.root / "reports/1/work-report-2026-11-13-2.md"
+        self.assertEqual(path.read_text(), pending["markdown"])
+
+    async def test_shutdown_during_overview_propagates_cancel_and_keeps_outbox(self):
+        from tg_summary_bot.work_reports import WORK_SHORT_PROMPT
+        for mid in (1, 2):
+            await self.save(mid)
+        started = asyncio.Event()
+
+        async def complete(*, system, user):
+            if system == WORK_SHORT_PROMPT:
+                started.set()
+                await asyncio.Event().wait()
+            return "Готовый подробный отчёт."
+
+        self.worker.reporter = WorkReporter(SimpleNamespace(complete=AsyncMock(side_effect=complete)), 1000)
+        task = asyncio.create_task(self.worker.tick(NOW))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertLogs(level="WARNING"), self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertIn("Готовый подробный отчёт.", (await self.worker.store.pending(1))["markdown"])
+        self.bot.send_document.assert_not_awaited()
+
+    async def test_successful_overview_updates_durable_report_before_upload(self):
+        for mid in (1, 2):
+            await self.save(mid)
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=["Полный отчёт.", "- Главное."]))
+        self.worker.reporter = WorkReporter(llm, 1000)
+        self.bot.send_document.side_effect = RuntimeError("delivery failed")
+        with self.assertLogs(level="WARNING"):
+            await self.tick(NOW)
+        pending = await self.worker.store.pending(1)
+        self.assertIn("## Коротко\n\n- Главное.", pending["markdown"])
+        self.assertIn("Полный отчёт.", pending["markdown"])
 
     async def test_local_write_failure_keeps_outbox_without_upload(self):
         await self.save(1)

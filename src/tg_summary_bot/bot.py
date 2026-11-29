@@ -1320,9 +1320,21 @@ async def create_dispatcher(
             return
         if result.status == "write_failed":
             await reply_logged(message, f"Задача №{result.number} сохранена в базе, но не удалось записать файл.")
+        elif result.status == "upload_not_started":
+            await reply_logged(message, f"Файл задачи №{result.number} сохранён, "
+                               "но отправка не началась: не удалось сохранить состояние в базе.")
         elif result.status == "upload_failed":
             await reply_logged(message, f"Файл задачи №{result.number} сохранён, "
                                "но не удалось подтвердить отправку в Telegram.")
+        elif result.status == "upload_uncertain":
+            await reply_logged(message, f"Для задачи №{result.number} уже была начата отправка, "
+                               "но её результат не сохранён. Проверьте чат: повторная отправка "
+                               "заблокирована, чтобы не создать дубликат.")
+        elif result.status == "upload_record_failed":
+            pin_note = "и закреплена" if result.pinned else "но не закреплена; закрепите файл вручную"
+            await reply_logged(message, f"Задача №{result.number} отправлена {pin_note}. "
+                               "Не удалось сохранить ID отправленного сообщения в базе. "
+                               "Повторная отправка этой задачи заблокирована, чтобы не создать дубликат.")
         elif result.status == "pin_failed":
             await reply_logged(message, f"Задача №{result.number} отправлена, но не закреплена. "
                                "Проверьте права бота или закрепите файл вручную.")

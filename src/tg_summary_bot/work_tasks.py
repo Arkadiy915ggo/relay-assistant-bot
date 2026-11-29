@@ -21,6 +21,7 @@ MAX_HISTORY_CHARS = 6000
 MAX_BODY_CHARS = 8000
 MAX_OUTPUT_TOKENS = 4096
 GENERATION_TIMEOUT_SECONDS = 180
+UPLOAD_RECORD_RETRY_DELAYS = (0.25, 0.5)
 
 SEARCH_PROMPT = """
 Определи, просит ли пользователь в поле request найти, вспомнить или учесть обсуждение
@@ -65,9 +66,10 @@ def _history_context(rows: list[tuple[int, str, str]]) -> list[dict]:
         budget = remaining - len(sender) - 50
         if budget < 200:
             break
-        excerpt = text[:budget]
-        history.append({"id": message_id, "sender": sender, "text": excerpt})
-        remaining = budget - len(excerpt)
+        if len(text) > budget:
+            continue  # Keep the match inside the already-centered snippet.
+        history.append({"id": message_id, "sender": sender, "text": text})
+        remaining = budget - len(text)
     return sorted(history, key=lambda entry: entry["id"])
 
 
@@ -92,6 +94,7 @@ def _document_path(root: Path, chat_id: int, task: StoredWorkTask) -> Path:
 class WorkTaskResult:
     number: int
     status: str
+    pinned: bool = False
 
 
 class InsufficientTaskContext(ValueError):
@@ -187,7 +190,10 @@ class WorkTaskCreator:
             task = await self.store.save_work_task(chat_id, request_id, assignee, body)
 
         uploaded_id = task.uploaded_message_id
+        recorded = True
         if uploaded_id is None:
+            if task.upload_attempted:
+                return WorkTaskResult(task.number, "upload_uncertain")
             path = _document_path(self.output_dir, chat_id, task)
             owner = f"**Ответственный:** {task.assignee}\n\n" if task.assignee else ""
             try:
@@ -195,6 +201,15 @@ class WorkTaskCreator:
             except OSError as exc:
                 self._log_failure("write", chat_id, task.number, exc)
                 return WorkTaskResult(task.number, "write_failed")
+            # Commit before calling Telegram. An uncertain response or lost DB
+            # write must never cause a blind resend, even after restart.
+            try:
+                claimed = await self.store.claim_work_task_upload(chat_id, request_id)
+            except Exception as exc:
+                self._log_failure("claim_upload", chat_id, task.number, exc)
+                return WorkTaskResult(task.number, "upload_not_started")
+            if not claimed:
+                return WorkTaskResult(task.number, "upload_uncertain")
             try:
                 sent = await message.reply_document(
                     FSInputFile(path), caption=f"Задача №{task.number}", parse_mode=None,
@@ -203,10 +218,7 @@ class WorkTaskCreator:
             except Exception as exc:
                 self._log_failure("upload", chat_id, task.number, exc)
                 return WorkTaskResult(task.number, "upload_failed")
-            try:
-                await self.store.set_work_task_upload(chat_id, request_id, uploaded_id)
-            except Exception as exc:
-                self._log_failure("record_upload", chat_id, task.number, exc)
+            recorded = await self._record_upload(chat_id, request_id, task.number, uploaded_id)
 
         try:
             await message.bot.pin_chat_message(
@@ -214,9 +226,22 @@ class WorkTaskCreator:
             )
         except Exception as exc:
             self._log_failure("pin", chat_id, task.number, exc)
-            return WorkTaskResult(task.number, "pin_failed")
+            return WorkTaskResult(task.number, "pin_failed" if recorded else "upload_record_failed")
+        if not recorded:
+            return WorkTaskResult(task.number, "upload_record_failed", pinned=True)
         logging.info("Work task delivered and pinned chat_id=%s number=%s", chat_id, task.number)
-        return WorkTaskResult(task.number, "ok")
+        return WorkTaskResult(task.number, "ok", pinned=True)
+
+    async def _record_upload(self, chat_id: int, request_id: int, number: int, uploaded_id: int) -> bool:
+        for attempt in range(len(UPLOAD_RECORD_RETRY_DELAYS) + 1):
+            try:
+                await self.store.set_work_task_upload(chat_id, request_id, uploaded_id)
+                return True
+            except Exception as exc:
+                self._log_failure("record_upload", chat_id, number, exc)
+                if attempt < len(UPLOAD_RECORD_RETRY_DELAYS):
+                    await asyncio.sleep(UPLOAD_RECORD_RETRY_DELAYS[attempt])
+        return False
 
     @staticmethod
     def _log_failure(stage: str, chat_id: int, number: int, exc: Exception) -> None:
