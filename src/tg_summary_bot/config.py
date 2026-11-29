@@ -196,6 +196,9 @@ class Settings:
     opencode_go_api_key: str = field(default="", repr=False)
     opencode_go_base_url: str = "https://opencode.ai/inference/go/openai/v1"
     opencode_go_model: str = "glm-5.3-flash"
+    work_tasks_enabled: bool = False
+    work_task_chat_ids: set[int] = field(default_factory=set)
+    work_task_output_dir: Path = Path("data/work_tasks")
 
     @property
     def resolved_llm_provider(self) -> str:
@@ -285,6 +288,9 @@ def load_settings() -> Settings:
 
     return Settings(
         work_reports_enabled=_bool(os.getenv("WORK_REPORTS_ENABLED", "false")),
+        work_tasks_enabled=_bool(os.getenv("WORK_TASKS_ENABLED", "false")),
+        work_task_chat_ids=_csv_ints(os.getenv("WORK_TASK_CHAT_IDS", "")),
+        work_task_output_dir=Path(os.getenv("WORK_TASK_OUTPUT_DIR", "data/work_tasks")),
         work_report_chat_ids=_csv_ints(os.getenv("WORK_REPORT_CHAT_IDS", "")),
         work_report_chat_start_message_ids=report_starts,
         work_report_min_messages=report_limits["WORK_REPORT_MIN_MESSAGES"],

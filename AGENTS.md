@@ -74,6 +74,7 @@ Current focused tests:
 - `src/tg_summary_bot/observability.py`: local operation logs and generic tracing hooks; no vendor SDK imports. `dev/opik` is a separate opt-in development distribution, not a bot dependency.
 - `src/tg_summary_bot/summarizer.py`: Russian summary prompts, chunking, partial summary merge.
 - `src/tg_summary_bot/work_reports.py`: opt-in daily work-topic Markdown reports, per-chat thresholds, SQLite checkpoint/outbox, local files and document uploads. `WORK_REPORT_CHAT_START_MESSAGE_IDS` sets an inclusive initial ID per chat, including older saved history; existing durable state is never reset by config changes. Delivered ranges do not overlap; late transcripts below the cursor stay excluded. Uses a separate provider/model; Ollama shares `gpu_lock`. Single process per database; uncertain Telegram sends can duplicate on retry.
+- `src/tg_summary_bot/work_tasks.py`: opt-in `/create task` Markdown generation, bounded same-chat history search on request, durable chat-scoped numbering, local files, document upload and best-effort pinning. Reuses the work report provider/model, with a separate output limit; Ollama shares `gpu_lock`.
 - `src/tg_summary_bot/assistant.py`: `/question` flow with relevant-context extraction for long histories.
 - `src/tg_summary_bot/image_recognizer.py`: manual `/image` and `/ocr` recognition through Ollama vision.
 - `src/tg_summary_bot/video_recognizer.py`: manual `/video` and `/vocr` key-frame recognition through Ollama vision with adaptive compression.
@@ -94,6 +95,7 @@ Current focused tests:
 - `/top`: show up to ten positive joke-point balances in deterministic order.
 - `/casino [stake|all]`, `/casino bot [stake|all]`: spin the Telegram `🎰` virtual slot for a custom or all-in virtual-point stake (default 10); no money, transfers, purchases, or withdrawals.
 - `/summary [period]`: summarize stored messages for the period; default comes from `DEFAULT_SUMMARY_PERIOD`.
+- `/create task [description]`: in enabled chats, create and pin a numbered Markdown task from text or a replied message; may search saved chat history when requested.
 - `/question [period] <text>`: answer using stored chat context when relevant.
 - `/ask [period] <text>`: alias of `/question`; `/ask voice [period] <text>` sends one answer as text then voice replies.
 - `/voice <text>`: optional CosyVoice 3 speech reply; `/voice_type [id|reset]` manages chat-scoped voice selection.

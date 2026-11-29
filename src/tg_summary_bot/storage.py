@@ -34,6 +34,14 @@ class StoredMessage:
     topic_name: str | None = None
 
 
+@dataclass(frozen=True)
+class StoredWorkTask:
+    number: int
+    assignee: str | None
+    body: str
+    uploaded_message_id: int | None
+
+
 def participant_key(sender_id: int | None, sender_name: str) -> str:
     if sender_id is not None:
         return f"id:{sender_id}"
@@ -293,6 +301,18 @@ class MessageStore:
                     chat_id INTEGER PRIMARY KEY,
                     voice_id TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS chat_work_tasks (
+                    chat_id INTEGER NOT NULL,
+                    task_number INTEGER NOT NULL,
+                    request_id INTEGER NOT NULL,
+                    assignee TEXT,
+                    body TEXT NOT NULL,
+                    uploaded_message_id INTEGER,
+                    PRIMARY KEY (chat_id, task_number),
+                    UNIQUE (chat_id, request_id)
                 )
             """)
             await db.execute(
@@ -1277,6 +1297,71 @@ class MessageStore:
                     ),
                 )
                 await db.commit()
+
+    async def search_work_task_history(
+        self, chat_id: int, before_id: int, terms: tuple[str, ...],
+    ) -> list[tuple[int, str, str]]:
+        if not terms:
+            return []
+
+        def relevance(text: str) -> int:
+            text = text.casefold()
+            return sum(term in text for term in terms)
+
+        async with aiosqlite.connect(self.database_path) as db:
+            await self._prepare_connection(db)
+            await db.create_function("work_task_relevance", 1, relevance, deterministic=True)
+            async with db.execute("""
+                WITH recent AS (
+                    SELECT message_id, substr(sender_name, 1, 100) AS sender,
+                           substr(text, 1, 1600) AS excerpt
+                    FROM messages
+                    WHERE chat_id = ? AND message_id < ? AND origin IN ('incoming', 'legacy')
+                    ORDER BY message_id DESC
+                    LIMIT 10000
+                )
+                SELECT message_id, sender, excerpt FROM recent
+                WHERE work_task_relevance(excerpt) > 0
+                ORDER BY work_task_relevance(excerpt) DESC, message_id DESC
+                LIMIT 24
+            """, (chat_id, before_id)) as cursor:
+                return await cursor.fetchall()
+
+    async def get_work_task(self, chat_id: int, request_id: int) -> StoredWorkTask | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            await self._prepare_connection(db)
+            async with db.execute("""
+                SELECT task_number, assignee, body, uploaded_message_id
+                FROM chat_work_tasks WHERE chat_id = ? AND request_id = ?
+            """, (chat_id, request_id)) as cursor:
+                row = await cursor.fetchone()
+        return StoredWorkTask(*row) if row else None
+
+    async def save_work_task(
+        self, chat_id: int, request_id: int, assignee: str | None, body: str,
+    ) -> StoredWorkTask:
+        async with aiosqlite.connect(self.database_path) as db:
+            await self._prepare_connection(db)
+            # Allocate the number in the same SQLite statement that inserts the task.
+            await db.execute("""
+                INSERT INTO chat_work_tasks (chat_id, task_number, request_id, assignee, body)
+                SELECT ?, COALESCE(MAX(task_number), 0) + 1, ?, ?, ?
+                FROM chat_work_tasks WHERE chat_id = ?
+                ON CONFLICT(chat_id, request_id) DO NOTHING
+            """, (chat_id, request_id, assignee, body, chat_id))
+            await db.commit()
+        task = await self.get_work_task(chat_id, request_id)
+        assert task is not None
+        return task
+
+    async def set_work_task_upload(self, chat_id: int, request_id: int, message_id: int) -> None:
+        async with aiosqlite.connect(self.database_path) as db:
+            await self._prepare_connection(db)
+            await db.execute("""
+                UPDATE chat_work_tasks SET uploaded_message_id = ?
+                WHERE chat_id = ? AND request_id = ?
+            """, (message_id, chat_id, request_id))
+            await db.commit()
 
     async def get_messages_since(
         self,

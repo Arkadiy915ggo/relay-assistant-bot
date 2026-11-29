@@ -1374,6 +1374,43 @@ WORK_REPORT_OUTPUT_DIR=data/work_reports
   retention/deletion is configured. Selecting a remote provider sends the chosen
   chats' message text to that provider: get appropriate workplace consent first.
 
+### Work tasks: `/create task`
+
+Enable tasks independently of daily reports. To use both in the same chat,
+put the same chat ID in `WORK_TASK_CHAT_IDS` and `WORK_REPORT_CHAT_IDS`.
+`ALLOWED_CHAT_IDS` still applies; an empty `WORK_TASK_CHAT_IDS` enables no chats.
+
+```dotenv
+WORK_TASKS_ENABLED=true
+WORK_TASK_CHAT_IDS=-1001234567890
+# Optional; this is the default:
+WORK_TASK_OUTPUT_DIR=data/work_tasks
+```
+
+Examples:
+
+- `/create task Добавить проверку статуса синхронизации, ответственный @anna`
+- `/create task Найди в чате обсуждение таймаутов синхронизации и оформи задачу по итогам`
+- Reply to a message with `/create task` to use its text or caption as the description.
+
+If the command asks for chat history, the bot searches by topic terms in up to
+10,000 recent saved messages from this chat (across its topics). It cannot read
+messages absent from its database. Tasks reuse `WORK_REPORT_PROVIDER` and
+`WORK_REPORT_MODEL`, including the provider's default model when the latter is
+blank. Tasks still have a separate output limit and can run with automatic
+reports disabled.
+With a remote provider the supplied description and selected excerpts are sent
+to that provider. Get appropriate workplace consent first.
+
+The bot numbers tasks separately per chat and keeps numbering in SQLite across
+restarts. It writes `1.md` or, for an explicitly named assignee, e.g.
+`2-@anna.md` under `WORK_TASK_OUTPUT_DIR/<chat_id>/`. The assignee also appears
+in the document. The bot replies with the file in the same chat/topic and tries
+to pin that document without a notification. The bot needs permission to send
+documents and pin messages. If sending or pinning fails, the local file is kept
+and the bot reports the failure; there is no background retry. Protect the
+database and task output directory, which contain work information.
+
 ### OpenCode Go endpoint
 
 The `opencode_go` provider uses the documented OpenAI-compatible endpoint:
@@ -1385,7 +1422,7 @@ for the client lifetime; they do not impersonate OpenCode or execute a coding ag
 
 **Eligibility caveat:** [Go's official documentation](https://opencode.ai/docs/go/)
 says it is designed for coding agents and clients should send typical coding-agent
-traffic. Automatic general chat reports may not be covered. Confirm this use with
+traffic. General chat reports and task generation may not be covered. Confirm this use with
 OpenCode before enabling it; use Ollama or an appropriate general-purpose API
 otherwise. Having a $10 subscription alone does not establish permission.
 
