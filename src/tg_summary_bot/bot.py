@@ -17,7 +17,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import FSInputFile, Message
 
 from tg_summary_bot.addressing import remove_aliases_from_text, split_aliases
@@ -62,6 +62,7 @@ from tg_summary_bot.transcript_formatter import TranscriptFormatter
 from tg_summary_bot.video_recognizer import VideoRecognizer
 from tg_summary_bot.web_search import WikipediaSearchClient, format_wiki_results
 from tg_summary_bot.work_reports import WorkReporter, WorkReportWorker, log_report_worker_failure
+from tg_summary_bot.work_tasks import MAX_INPUT_CHARS, InsufficientTaskContext, WorkTaskCreator
 from tg_summary_bot.youtube import (
     YouTubeDownloadError,
     download_youtube_video,
@@ -1019,6 +1020,7 @@ async def create_dispatcher(
     joke_selector: JokeSelector | None = None,
     speech_synthesizer: SpeechSynthesizer | None = None,
     voice_registry: VoiceRegistry | None = None,
+    work_task_creator: WorkTaskCreator | None = None,
 ) -> Dispatcher:
     dp = ChatOrderedDispatcher()
     profile_refresh_tasks: set[asyncio.Task[None]] = set()
@@ -1282,10 +1284,69 @@ async def create_dispatcher(
         _bot_id, _username, fallback_name = await cached_bot_identity(bot)
         return f"id:{bot_id}", aliases[0].alias if aliases else fallback_name
 
+    def work_tasks_allowed(chat_id: int) -> bool:
+        return (
+            work_task_creator is not None
+            and settings.work_tasks_enabled
+            and chat_id in settings.work_task_chat_ids
+            and is_allowed(settings, chat_id)
+        )
+
+    @dp.message(Command("create"))
+    async def create_command(message: Message, command: CommandObject) -> None:
+        if not work_tasks_allowed(message.chat.id):
+            return
+        args = (command.args or "").split(maxsplit=1)
+        request = args[1].strip() if len(args) > 1 else ""
+        source = message.reply_to_message
+        reply = (source.text or source.caption or "").strip() if source else ""
+        if not args or args[0].casefold() != "task" or not (request or reply):
+            await reply_logged(message, "Использование: `/create task <что сделать>` "
+                               "или `/create task` в ответ на сообщение с описанием.")
+            return
+        if len(request) > MAX_INPUT_CHARS:
+            await reply_logged(message, f"Описание задачи должно быть не длиннее {MAX_INPUT_CHARS} символов.")
+            return
+        assert work_task_creator is not None
+        try:
+            result = await work_task_creator.create(message, request, reply[:MAX_INPUT_CHARS])
+        except InsufficientTaskContext:
+            await reply_logged(message, "Не хватило сведений для задачи. Уточните, что нужно сделать.")
+            return
+        except Exception as exc:
+            logging.warning("Work task creation failed chat_id=%s error_type=%s",
+                            message.chat.id, type(exc).__name__)
+            await reply_logged(message, "Не удалось создать задачу. Попробуйте позже.")
+            return
+        if result.status == "write_failed":
+            await reply_logged(message, f"Задача №{result.number} сохранена в базе, но не удалось записать файл.")
+        elif result.status == "upload_not_started":
+            await reply_logged(message, f"Файл задачи №{result.number} сохранён, "
+                               "но отправка не началась: не удалось сохранить состояние в базе.")
+        elif result.status == "upload_failed":
+            await reply_logged(message, f"Файл задачи №{result.number} сохранён, "
+                               "но не удалось подтвердить отправку в Telegram.")
+        elif result.status == "upload_uncertain":
+            await reply_logged(message, f"Для задачи №{result.number} уже была начата отправка, "
+                               "но её результат не сохранён. Проверьте чат: повторная отправка "
+                               "заблокирована, чтобы не создать дубликат.")
+        elif result.status == "upload_record_failed":
+            pin_note = "и закреплена" if result.pinned else "но не закреплена; закрепите файл вручную"
+            await reply_logged(message, f"Задача №{result.number} отправлена {pin_note}. "
+                               "Не удалось сохранить ID отправленного сообщения в базе. "
+                               "Повторная отправка этой задачи заблокирована, чтобы не создать дубликат.")
+        elif result.status == "pin_failed":
+            await reply_logged(message, f"Задача №{result.number} отправлена, но не закреплена. "
+                               "Проверьте права бота или закрепите файл вручную.")
+
     @dp.message(Command("start", "help"))
     async def help_command(message: Message) -> None:
         if not is_allowed(settings, message.chat.id):
             return
+        work_task_help = (
+            "`/create task <описание>` — создать, отправить и закрепить задачу\n"
+            if work_tasks_allowed(message.chat.id) else ""
+        )
         await answer_logged(
             message,
             "I store new text messages from this chat and produce short summaries.\n\n"
@@ -1294,6 +1355,7 @@ async def create_dispatcher(
             "`/summary 6h` - last 6 hours\n"
             "`/summary 7d` - last 7 days\n"
             "`/summary today` - today in UTC\n"
+            f"{work_task_help}"
             "`/balance` - your joke points in this chat\n"
             "`/top` - top joke points in this chat\n"
             "`/casino [stake|all]` - spin for chat points; default stake: 10\n"
@@ -3980,6 +4042,10 @@ async def run_bot(settings: Settings) -> None:
         else None
     )
     gpu_lock = asyncio.Lock()
+    work_task_creator = (
+        WorkTaskCreator.from_settings(settings, store, gpu_lock)
+        if settings.work_tasks_enabled and settings.work_task_chat_ids else None
+    )
 
     dp = await create_dispatcher(
         settings,
@@ -3996,6 +4062,7 @@ async def run_bot(settings: Settings) -> None:
         gpu_lock,
         intent_router,
         joke_selector,
+        work_task_creator=work_task_creator,
     )
 
     logging.info("Bot started with LLM provider: %s", settings.resolved_llm_provider)

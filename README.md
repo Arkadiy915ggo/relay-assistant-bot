@@ -1341,6 +1341,12 @@ WORK_REPORT_OUTPUT_DIR=data/work_reports
   budget of 128 characters. Oversized notes get one retry from the original input;
   repeated violations fail with `notes_budget_exceeded`, preserving the checkpoint.
   Notes are never mechanically clipped. Only the final call produces the full report.
+- Each Markdown document starts with `Коротко`: up to five bullets and 500
+  characters on decisions, next steps and blockers. `Подробный отчёт` follows
+  in the original per-topic format. The short section is generated separately
+  from the detailed report. The complete detailed report is checkpointed in the
+  outbox before the optional overview call; an overview timeout or shutdown
+  preserves it for delivery on the next worker pass, including on the same day.
 - The exact Markdown is persisted in a SQLite outbox, saved atomically under
   `WORK_REPORT_OUTPUT_DIR/<chat_id>/work-report-<date>-<last-message-id>.md`, then
   uploaded as a document to that same chat. Bot permissions must allow documents.
@@ -1374,6 +1380,52 @@ WORK_REPORT_OUTPUT_DIR=data/work_reports
   retention/deletion is configured. Selecting a remote provider sends the chosen
   chats' message text to that provider: get appropriate workplace consent first.
 
+### Work tasks: `/create task`
+
+Enable tasks independently of daily reports. To use both in the same chat,
+put the same chat ID in `WORK_TASK_CHAT_IDS` and `WORK_REPORT_CHAT_IDS`.
+`ALLOWED_CHAT_IDS` still applies; an empty `WORK_TASK_CHAT_IDS` enables no chats.
+
+```dotenv
+WORK_TASKS_ENABLED=true
+WORK_TASK_CHAT_IDS=-1001234567890
+# Optional; this is the default:
+WORK_TASK_OUTPUT_DIR=data/work_tasks
+```
+
+Examples:
+
+- `/create task Добавить проверку статуса синхронизации, ответственный @anna`
+- `/create task Найди в чате обсуждение таймаутов синхронизации и оформи задачу по итогам`
+- Reply to a message with `/create task` to use its text or caption as the description.
+
+If the command asks for chat history, the bot searches by topic terms in up to
+10,000 recent saved messages from this chat (across its topics). It cannot read
+messages absent from its database. Search scores the full saved message, then
+returns bounded excerpts around matches, including matches late in long messages.
+Tasks reuse `WORK_REPORT_PROVIDER` and
+`WORK_REPORT_MODEL`, including the provider's default model when the latter is
+blank. Tasks still have a separate output limit and can run with automatic
+reports disabled.
+With a remote provider the supplied description and selected excerpts are sent
+to that provider. Get appropriate workplace consent first.
+
+The bot numbers tasks separately per chat and keeps numbering in SQLite across
+restarts. It writes `1.md` or, for an explicitly named assignee, e.g.
+`2-@anna.md` under `WORK_TASK_OUTPUT_DIR/<chat_id>/`. The assignee also appears
+in the document. The bot replies with the file in the same chat/topic and tries
+to pin that document without a notification. The bot needs permission to send
+documents and pin messages. If sending or pinning fails, the local file is kept
+and the bot reports the failure; there is no background retry. Protect the
+database and task output directory, which contain work information.
+
+Before uploading a task the bot durably records the attempt. Once Telegram
+returns a message ID, recording that ID in SQLite is retried up to three times
+without resending the file. If all writes fail, the bot reports partial success
+and still tries to pin the known message. Replaying the same command message
+after an uncertain upload/DB outcome does not resend the document, even after a
+restart; check the chat manually. Sending a new command creates a new task.
+
 ### OpenCode Go endpoint
 
 The `opencode_go` provider uses the documented OpenAI-compatible endpoint:
@@ -1385,7 +1437,7 @@ for the client lifetime; they do not impersonate OpenCode or execute a coding ag
 
 **Eligibility caveat:** [Go's official documentation](https://opencode.ai/docs/go/)
 says it is designed for coding agents and clients should send typical coding-agent
-traffic. Automatic general chat reports may not be covered. Confirm this use with
+traffic. General chat reports and task generation may not be covered. Confirm this use with
 OpenCode before enabling it; use Ollama or an appropriate general-purpose API
 otherwise. Having a $10 subscription alone does not establish permission.
 
