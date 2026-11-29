@@ -95,6 +95,32 @@ class SemanticSearchTests(unittest.IsolatedAsyncioTestCase):
             asyncio.Lock(), chat_id=1, before_id=2, query='shader')
         self.assertEqual(result.messages[0].message_id, 1)
 
+    async def test_invalid_middle_batch_and_failed_final_rank_keep_verified_sources(self):
+        sources = [message(i, 'x' * 1750) for i in range(14)]
+        for invalid in ['bad json', '{"matches":[{"message_id":5,"quote":"not in source"}]}']:
+            accepted = []
+            calls = 0
+            async def complete(**kwargs):
+                nonlocal calls
+                data = json.loads(kwargs['user'])
+                if 'messages' not in data:
+                    return '{"queries":["тема"]}'
+                if data['final']:
+                    raise RuntimeError('model unavailable')
+                calls += 1
+                if calls == 2:
+                    return invalid
+                mid = data['selectable_ids'][0]
+                accepted.append(mid)
+                return json.dumps({'matches': [{'message_id': mid, 'quote': 'xxx'}]})
+
+            result = await semantic_search(store_for(sources),
+                SimpleNamespace(complete=complete, unload=AsyncMock()), asyncio.Lock(),
+                chat_id=1, before_id=20, query='тема')
+            self.assertTrue(result.incomplete)
+            self.assertGreaterEqual(calls, 3)
+            self.assertEqual([m.message_id for m in result.messages], accepted)
+
     async def test_external_cancellation_propagates_and_unloads(self):
         started = asyncio.Event()
 

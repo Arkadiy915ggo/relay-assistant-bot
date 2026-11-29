@@ -10,6 +10,10 @@ SEARCH_REQUEST_RE = re.compile(
     r"(?:найди|поищи|отыщи|разыщи|ищи|(?:выполни|сделай|проведи|запусти)\s+поиск)\b",
     re.IGNORECASE,
 )
+EXTERNAL_SEARCH_RE = re.compile(
+    r"\b(?:в\s+(?:википедии|интернете|гугле|сети)|на\s+(?:ютубе|youtube))\b",
+    re.IGNORECASE,
+)
 
 
 def is_chat_search_request(text: str) -> bool:
@@ -18,10 +22,12 @@ def is_chat_search_request(text: str) -> bool:
     if not match:
         return False
     # Keep explicit external searches on the existing wiki/question routes.
-    return not re.match(
-        r"\s*(?:пожалуйста[,\s]+)?(?:в\s+(?:википедии|интернете|гугле|сети)|на\s+(?:ютубе|youtube)|wikipedia\b)",
-        text[match.end():], re.IGNORECASE,
-    )
+    request = re.sub(r"^\s*(?:пожалуйста[,\s]+)?", "", text[match.end():], flags=re.IGNORECASE)
+    # Here the destination is explicit; a later "в интернете" can be the topic.
+    if re.match(r"в\s+(?:(?:этом|нашем)\s+)?чате\b", request, re.IGNORECASE):
+        return True
+    return not (EXTERNAL_SEARCH_RE.search(request)
+                or re.match(r"wikipedia\b", request, re.IGNORECASE))
 SELF_SEARCH_RE = re.compile(r"\b(?:где\s+я|я\s+(?:(?:когда-то|раньше|тогда)\s+)?(?:писал\w*|говорил\w*|написал\w*|рассказывал\w*|упоминал\w*)|мо[ийеё]\s+сообщени\w*)\b", re.IGNORECASE)
 
 

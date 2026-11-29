@@ -24,6 +24,7 @@ SYSTEM = """Ты ищешь исходные сообщения в истори�
 При final=true ранжируй кандидатов из разных частей истории и отсеки нерелевантные.
 Если запрошен список задач, предпочитай сам список конкретных действий обсуждению темы
 или упоминанию того, что такой список существовал. Не выбирай просто похожую тему.
+Если ищут ссылку, дату или число, предпочитай исходный ответ с ними, а не просьбу их прислать.
 Поле context — только соседние реплики для понимания смысла, не отдельные кандидаты.
 """
 
@@ -156,21 +157,45 @@ async def semantic_search(
                 size += rendered_size
             if batch:
                 batches.append((batch, contexts))
+            # Keep the parent question when comparing short answers from different batches.
+            rank_contexts = {
+                mid: [row for row in context if row['message_id'] == originals[mid].reply_to_message_id]
+                for _, group in batches for mid, context in group.items()
+            }
+            async def rank(pool: list[StoredMessage]) -> list[StoredMessage]:
+                nonlocal incomplete
+                try:
+                    return await choose(pool, rank_contexts, final=True)
+                except TimeoutError:
+                    raise
+                except Exception:
+                    logging.warning('Chat search ranking unavailable chat_id=%s', chat_id)
+                    incomplete = True
+                    return pool[:5]
+
             for batch, contexts in batches:
-                found = await choose(batch, contexts)
-                # Windows never permit a quote that was not in the actual source.
-                if any(m.text not in originals[m.message_id].text for m in found):
-                    raise RuntimeError('AI search quote is not in original source')
+                try:
+                    found = await choose(batch, contexts)
+                    # Windows never permit a quote that was not in the actual source.
+                    if any(m.text not in originals[m.message_id].text for m in found):
+                        raise RuntimeError('AI search quote is not in original source')
+                except TimeoutError:
+                    raise
+                except Exception:
+                    logging.warning('Chat search batch unavailable chat_id=%s', chat_id)
+                    incomplete = True
+                    continue
                 scanned += len(batch)
                 merged = {m.message_id: m for m in candidates}
                 merged.update({m.message_id: m for m in found})
                 if len(merged) > 5:
-                    # Publish only after ranking succeeds: timeout cannot expose >5 results.
-                    candidates = await choose(list(merged.values()), {}, final=True)
+                    # Keep a validated, bounded fallback even if the ranking call fails.
+                    candidates = list(merged.values())[:5]
+                    candidates = await rank(list(merged.values()))
                 else:
                     candidates = list(merged.values())
             if len(batches) > 1 and len(candidates) > 1:
-                candidates = await choose(candidates, {}, final=True)
+                candidates = await rank(candidates)
     except TimeoutError:
         incomplete = True
     logging.info('Chat search finished chat_id=%s evaluated=%s results=%s incomplete=%s', chat_id, scanned, len(candidates), incomplete)

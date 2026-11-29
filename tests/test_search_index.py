@@ -54,6 +54,35 @@ class SearchIndexTests(unittest.IsolatedAsyncioTestCase):
         self.store._message_search_fts_available = True
         self.assertEqual(await self.store.get_search_candidates(**kwargs), [])
 
+    async def test_exact_code_and_phrase_survive_broad_expansions(self):
+        await self.save(1, 'Ошибка E7421: обновите сертификат')
+        await self.save(2, 'Нужен зелёный пропуск')
+        for mid in range(3, 43):
+            await self.save(mid, 'E74210: пропуск временный зелёный, проблема сервера, сбой приложения')
+        for fts in (self.store._message_search_fts_available, False):
+            self.store._message_search_fts_available = fts
+            for query, wanted in [('E7421', 1), ('зелёный пропуск', 2),
+                                  ('найди сообщение про «зелёный пропуск»', 2)]:
+                hits = await self.store.get_search_candidates(chat_id=1, before_id=50,
+                    queries=[query, 'проблема сервера', 'сбой приложения'])
+                self.assertEqual(hits[0].message_id, wanted)
+                self.assertEqual(len(hits), 30)
+
+    async def test_distant_reply_candidate_obeys_all_source_filters(self):
+        await self.save(1, 'Скинь ссылку на регламент отпусков')
+        await self.save(6, 'Вижу', reply=1, sender=8)
+        await self.save(7, 'https://example.org/p/24', reply=1)
+        await self.save(8, 'Другой чат', reply=1, chat=2)
+        await self.save(9, 'Слишком поздно', reply=1)
+        async with aiosqlite.connect(self.store.database_path) as db:
+            await db.executemany("""INSERT INTO messages(chat_id,message_id,chat_type,sender_id,sender_name,text,
+                created_at,reply_to_message_id,origin,kind) VALUES(1,?,'group',7,'Alice','нет',?,1,?,?)""",
+                [(2, '2001-01-01', 'incoming', 'text'), (3, '2020-06-01', 'generated', 'tts_text')])
+            await db.commit()
+        hits = await self.store.get_search_candidates(chat_id=1, before_id=9, sender_id=7,
+            since=datetime(2010, 1, 1, tzinfo=timezone.utc), queries=['ссылка на регламент отпусков'])
+        self.assertEqual([m.message_id for m in hits], [1, 7])
+
     async def test_context_is_chat_scoped_snapshot_bounded_and_reply_aware(self):
         await self.save(1, 'Обсуждаем графику', sender=8)
         await self.save(2, 'Другая тема')

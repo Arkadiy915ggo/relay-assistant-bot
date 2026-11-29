@@ -26,6 +26,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             'отыщи тот разговор', 'разыщи обсуждение', 'ищи про Blender',
             'выполни поиск про освещение', 'сделай поиск старого обсуждения',
             'проведи поиск', 'запусти поиск про проект', 'Пожалуйста, найди про отпуск',
+            'найди в нашем чате обсуждение безопасности в интернете',
         ):
             with self.subTest(request=request):
                 self.assertTrue(is_chat_search_request(request))
@@ -37,6 +38,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             'как найти сообщение?', 'надо найти сообщение', 'я сказал: найди сообщение',
             'не ищи сообщения', 'найти сообщение было сложно',
             'найди в википедии Ada Lovelace', 'поищи в интернете видеокарту',
+            'найди информацию про Blender в интернете', 'найди Ada Lovelace в Википедии',
         ):
             with self.subTest(request=request):
                 self.assertFalse(is_chat_search_request(request))
@@ -51,13 +53,13 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.store = MessageStore(Path(self.directory.name) / 'search.sqlite3')
         await self.store.init()
 
-    async def save(self, message_id, *, chat_id=1, sender_id=7, text='Купил новую видеокарту', origin='incoming', kind='text'):
+    async def save(self, message_id, *, chat_id=1, sender_id=7, text='Купил новую видеокарту', origin='incoming', kind='text', reply_to=None):
         await self.store.save_message(
             chat_id=chat_id, message_id=message_id, chat_type='supergroup', sender_id=sender_id,
-            sender_name='Alice', text=text, created_at=NOW, reply_to_message_id=None, origin=origin, kind=kind, replace=True,
+            sender_name='Alice', text=text, created_at=NOW, reply_to_message_id=reply_to, origin=origin, kind=kind, replace=True,
         )
 
-    async def handler(self, *, allowed=None):
+    async def handler(self, *, allowed=None, model=None):
         async def complete(**kwargs):
             payload = json.loads(kwargs['user'])
             if 'messages' not in payload:
@@ -68,7 +70,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             return json.dumps({'matches': matches[:5]})
         dp = await create_dispatcher(
             SimpleNamespace(allowed_chat_ids=allowed or set()), self.store,
-            SimpleNamespace(), SimpleNamespace(llm=SimpleNamespace(complete=complete, unload=AsyncMock())), None, SimpleNamespace(), SimpleNamespace(),
+            SimpleNamespace(), SimpleNamespace(llm=SimpleNamespace(complete=model or complete, unload=AsyncMock())), None, SimpleNamespace(), SimpleNamespace(),
             SimpleNamespace(), SimpleNamespace(), None, None, asyncio.Lock(), SimpleNamespace(),
         )
         return next(h.callback for h in dp.message.handlers if h.callback.__name__ == 'search_command')
@@ -110,6 +112,27 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs['reply_parameters'].message_id, 1)
         self.assertFalse(kwargs['reply_parameters'].allow_sending_without_reply)
         self.assertIsNone(kwargs['parse_mode'])
+
+    async def test_link_reply_without_query_terms_can_be_delivered_as_best_source(self):
+        url = 'https://example.org/p/24'
+        await self.save(1, text='Скинь ссылку на регламент отпусков')
+        for mid in range(2, 6):
+            await self.save(mid, text='Параллельное обсуждение')
+        await self.save(6, text=url, reply_to=1)
+
+        async def model(**kwargs):
+            data = json.loads(kwargs['user'])
+            if 'messages' not in data:
+                return '{"queries":["регламент отпусков"]}'
+            reply = next(m for m in data['messages'] if m['text'] == url)
+            self.assertIn(reply['message_id'], data['selectable_ids'])
+            self.assertIn(1, [m['message_id'] for m in reply['context']])
+            return json.dumps({'matches': [{'message_id': reply['message_id'], 'quote': url}]})
+
+        message = self.message('/search ссылка на регламент отпусков')
+        await (await self.handler(model=model))(message)
+        self.assertEqual(message.answer.await_args.kwargs['reply_parameters'].message_id, 6)
+        self.assertIn(url, message.answer.await_args.args[0])
 
     async def test_deleted_source_fallback_and_denied_access(self):
         await self.save(1)

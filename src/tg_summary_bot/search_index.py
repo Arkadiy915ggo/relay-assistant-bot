@@ -23,6 +23,8 @@ def prefix(word: str) -> str:
 
 
 async def init_search_index(db: aiosqlite.Connection) -> bool:
+    await db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_search_replies
+        ON messages(chat_id, reply_to_message_id, message_id) WHERE reply_to_message_id IS NOT NULL""")
     cursor = await db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_search_fts'")
     exists = await cursor.fetchone()
     await cursor.close()
@@ -61,10 +63,24 @@ async def retrieve_candidates(
     params = (chat_id, before_id, sender_id, sender_id, since.isoformat() if since else None, since.isoformat() if since else None)
     scores: dict[int, float] = {}
     sources: dict[int, dict] = {}
+    original_words = terms(queries[0])
+    original = tuple(prefix(w) for w in original_words)
+    normalized = queries[0].casefold().replace('ё', 'е')
+    literals = [normalized, *re.findall(r'["«]([^"»]+)["»]', normalized)]
+    phrases = {' ' + ' '.join(words) + ' ' for value in literals
+               if (words := re.findall(r'[^\W_]+', value))}
+    identifiers = {w for w in original_words if any(c.isdigit() for c in w)}
+    protected: list[int] = []
     for group in groups:
         def score(text: str) -> int:
             words = re.findall(r'[^\W_]+', text.casefold().replace('ё', 'е'))
-            return sum(any(w.startswith(term) for w in words) for term in group)
+            coverage = sum(any(w.startswith(term) for w in words) for term in group)
+            if group == original and coverage:
+                # Outrank prefix-only matches (E74210 is not the code E7421).
+                coverage += 32 * len(identifiers.intersection(words))
+                joined = ' ' + ' '.join(words) + ' '
+                coverage += 16 * any(phrase in joined for phrase in phrases)
+            return coverage
 
         await db.create_function('search_candidate_score', 1, score)
         if fts:
@@ -86,4 +102,23 @@ async def retrieve_candidates(
             mid = row['message_id']
             sources[mid] = dict(row)
             scores[mid] = scores.get(mid, 0) + 1 / (30 + rank)
-    return [sources[mid] for mid in sorted(scores, key=lambda mid: (-scores[mid], -mid))[:limit]]
+            if group == original and rank < 5:
+                protected.append(mid)
+    lexical = list(dict.fromkeys([*protected, *sorted(scores, key=lambda mid: (-scores[mid], -mid))]))
+    # A short reply (e.g. just a URL) may share no terms with the query.
+    # Share five reply slots between anchors; keep the same scope and total budget.
+    anchors = lexical[:min(5, limit)]
+    reply_lists = []
+    for mid in anchors:
+        async with db.execute(f"""SELECT m.* FROM messages m WHERE {scope}
+                AND m.reply_to_message_id=? ORDER BY m.message_id LIMIT 3""", (*params, mid)) as cursor:
+            replies = []
+            for row in await cursor.fetchall():
+                reply = row['message_id']
+                if reply not in anchors:
+                    sources[reply] = dict(row)
+                    replies.append(reply)
+            reply_lists.append(replies)
+    promoted = [replies[i] for i in range(3) for replies in reply_lists if i < len(replies)][:5]
+    ordered = dict.fromkeys([*anchors, *promoted, *lexical])
+    return [sources[mid] for mid in list(ordered)[:limit]]
