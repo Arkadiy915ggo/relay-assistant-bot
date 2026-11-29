@@ -39,6 +39,7 @@ The repository uses the standard-library `unittest` framework with fakes and tem
 Current focused tests:
 
 - `tests/test_addressing.py`: aliases, mentions, token boundaries, and one-total-typo behavior.
+- `tests/test_work_reports.py`: daily schedules, threshold carry-forward, chat isolation/provenance, durable upload retries, local files, GPU locking, bounded prompts and fake-HTTP OpenCode Go requests (no live bot/model calls).
 - `tests/test_storage_aliases.py`: chat-scoped alias persistence.
 - `tests/test_intent_router.py`: strict routing, explicit meme/profile guards, GPU sequencing, surprise meme policy, and command admission.
 - `tests/test_operation_stabilization.py`: generated-context persistence and content-free terminal outcomes.
@@ -72,6 +73,9 @@ Current focused tests:
 - `src/tg_summary_bot/llm.py`: `LLMClient` abstraction plus OpenAI and Ollama clients.
 - `src/tg_summary_bot/observability.py`: local operation logs and generic tracing hooks; no vendor SDK imports. `dev/opik` is a separate opt-in development distribution, not a bot dependency.
 - `src/tg_summary_bot/summarizer.py`: Russian summary prompts, chunking, partial summary merge.
+- `src/tg_summary_bot/work_reports.py`: opt-in daily work-topic Markdown reports, per-chat thresholds, SQLite checkpoint/outbox, local files and document uploads. `WORK_REPORT_CHAT_START_MESSAGE_IDS` sets an inclusive initial ID per chat, including older saved history; existing durable state is never reset by config changes. Delivered ranges do not overlap; late transcripts below the cursor stay excluded. Uses a separate provider/model; Ollama shares `gpu_lock`. Single process per database; uncertain Telegram sends can duplicate on retry.
+- `src/tg_summary_bot/work_tasks.py`: opt-in `/create task` Markdown generation, bounded same-chat history search on request, durable chat-scoped numbering, local files, document upload and best-effort pinning. Reuses the work report provider/model, with a separate output limit; Ollama shares `gpu_lock`.
+- Work reports checkpoint the full detailed document before generating the optional short overview; a timeout/shutdown during the overview leaves a deliverable outbox entry for the next pass. Task uploads durably mark attempts before Telegram sends; failed upload-ID persistence retries only SQLite and reports partial success, while same-command replays never blindly resend an uncertain upload.
 - `src/tg_summary_bot/assistant.py`: `/question` flow with relevant-context extraction for long histories.
 - `src/tg_summary_bot/image_recognizer.py`: manual `/image` and `/ocr` recognition through Ollama vision.
 - `src/tg_summary_bot/video_recognizer.py`: manual `/video` and `/vocr` key-frame recognition through Ollama vision with adaptive compression.
@@ -92,6 +96,7 @@ Current focused tests:
 - `/top`: show up to ten positive joke-point balances in deterministic order.
 - `/casino [stake|all]`, `/casino bot [stake|all]`: spin the Telegram `🎰` virtual slot for a custom or all-in virtual-point stake (default 10); no money, transfers, purchases, or withdrawals.
 - `/summary [period]`: summarize stored messages for the period; default comes from `DEFAULT_SUMMARY_PERIOD`.
+- `/create task [description]`: in enabled chats, create and pin a numbered Markdown task from text or a replied message; may search saved chat history when requested.
 - `/question [period] <text>`: answer using stored chat context when relevant.
 - `/search [period] <request>`: two-stage AI search over incoming/legacy messages in the current allowed chat. Up to six AI query expansions (30s) plus original-query FTS5 retrieval across all history, up to 30 candidates, then contextual AI selection/ranking with exact ID/quote validation. Startup backfills the index; SQLite triggers maintain insert/update/delete, with bounded aiosqlite-worker fallback without FTS5. Question LLM/shared GPU lock, released/unloaded per call; 180s overall / 90s selection calls. Explicit leading alias search commands and Telegram-ID-scoped “my messages” are supported. Reply to best source, at most five results even on timeout; report incomplete processing honestly. No embeddings or pre-bot history access.
 - `/ask [period] <text>`: alias of `/question`; `/ask voice [period] <text>` sends one answer as text then voice replies.
@@ -108,6 +113,7 @@ Current focused tests:
 SQLite tables are initialized in `MessageStore.init()`:
 
 - `messages`: primary key `(chat_id, message_id)`, stores normalized text/captions/transcripts/OCR results with UTC `created_at` and optional `reply_to_message_id`.
+- `messages.message_thread_id` and `chat_forum_topics`: forum topic IDs for newly saved messages and chat-scoped names learned from service/reply-root creation events and rename events. Work reports summarize each topic separately; historical rows without metadata remain explicitly unclassified. Thresholds/checkpoints stay chat-scoped.
 - `messages.origin`/`messages.kind`: explicit provenance. Only `incoming/text`, `incoming/caption`, `incoming/voice_transcript`, and `assistant/assistant_answer` are eligible Joke Points sources; migrated legacy rows remain ineligible.
 - `images`: primary key `(chat_id, message_id)`, stores Telegram `file_id` and metadata for later manual recognition.
 - `videos`: primary key `(chat_id, message_id)`, stores Telegram `file_id`, duration, size, and metadata for later manual recognition.
@@ -121,6 +127,8 @@ SQLite tables are initialized in `MessageStore.init()`:
 - `chat_casino_spins`: idempotent virtual slot reserve/settle/refund records linked to ledger rows by `casino_spin_id`.
 - `chat_joke_inbox`, `chat_joke_jobs`, `chat_joke_job_items`, `chat_joke_outbox`: durable autonomous joke queue, immutable blocks, fenced leases, and post-award delivery.
 - `chat_voice_settings`: chat-scoped voice preset ID and update timestamp; created idempotently at startup.
+- `work_report_state`, `work_report_outbox`: initialized by the opt-in report worker; durable initial lookback, source cursor, daily admission and pending Markdown document uploads.
+- Work-report daily ranges have a durable `batch_end_id`/`batch_day` and generation-attempt cursor/day; `WORK_REPORT_MESSAGES_PER_DOCUMENT` (default 500) splits them into independent documents, including short tails. Each confirmed upload advances the cursor; restart resumes the remaining range without daily threshold rechecks. `WORK_REPORT_MAX_MESSAGES` caps daily admission, not individual documents.
 
 ## Important Behavior
 
@@ -142,7 +150,8 @@ SQLite tables are initialized in `MessageStore.init()`:
 - Video recognition can include audio transcription when `VIDEO_TRANSCRIBE_AUDIO=true` and a transcriber is configured.
 - Long summaries/questions are chunked before model calls; final summaries merge partials.
 - `/summary` takes an eligible raw snapshot, then runs a strict joke selector in a second acquisition of the existing shared `gpu_lock`; awards are committed atomically only after that lock is released. `/compare` never selects or awards jokes.
-- With `AUTONOMOUS_JOKES_ENABLED=true`, a background worker creates 50-message or aged 5-49-message blocks after 3 days; `/summary` becomes read-only for awards. Shadow mode persists results without points or Telegram notifications.
+- With `AUTONOMOUS_JOKES_ENABLED=true`, a background worker creates 50-message or 5-49-message blocks after a partial wait (default 24h, capped at half the freshness window); `/summary` becomes read-only for awards. Shadow mode persists results without points or Telegram notifications.
+- `JOKE_MAX_SOURCE_AGE=48h` applies to source timestamps for automatic selection/retries, public notices, and the `/summary` joke section, not the summary text or earned points. All-stale jobs are left untouched; mixed jobs only submit fresh candidates.
 - The autonomous worker shares `gpu_lock` and uses bounded warm judge sessions (8 calls / soft 120s), yielding between sessions without discarding tournament progress. Scheduled runs default to 6h / 4 jobs; SQLite admission survives restart, and outbox polling remains independent. Short 50-message blocks fit one selection within the existing character budget, then qualification. Awards commit outside the GPU lock. It cannot recover Telegram history unavailable to the Bot API.
 - A separate durable `validation_failures` counter quarantines a joke job after 3 malformed results; `quarantined_at` excludes automatic claims while preserving the legacy retry status and source block. Transient errors do not consume that limit; new counters start at zero on upgrade.
 - Jobs and outbox claims apply the current `ALLOWED_CHAT_IDS` and joke-disabled chat policy; excluded work stays paused without losing its durable state. Activation and backfill failures are retried in the worker loop.
@@ -183,6 +192,7 @@ Use `.env.example` as the source of truth for documented environment variables. 
 - Summary limits: `MAX_MESSAGE_CHARS`, `MAX_SUMMARY_INPUT_CHARS`, `CHUNK_CHARS`, `DEFAULT_SUMMARY_PERIOD`.
 - Memory settings in code: `MEMORY_ENABLED`, `MEMORY_RECENT_PERIOD`, `MEMORY_CHUNK_CHARS`, `MEMORY_MAX_BLOCKS`, `MEMORY_SEARCH_LIMIT`.
 - Profile refresh: `PROFILE_MODEL`, `PROFILE_BATCH_CHARS`, `PROFILE_BATCH_MESSAGES`, `PROFILE_NUM_PREDICT`, `PROFILE_TIMEOUT_SECONDS`, `PROFILE_REFRESH_INTERVAL_SECONDS`.
+- Work reports: `WORK_REPORTS_ENABLED`, `WORK_REPORT_CHAT_IDS`, `WORK_REPORT_MIN_MESSAGES`, JSON `WORK_REPORT_CHAT_MIN_MESSAGES`, `WORK_REPORT_HOUR`, `WORK_REPORT_TIMEZONE`, `WORK_REPORT_OUTPUT_DIR`, `WORK_REPORT_PROVIDER`, `WORK_REPORT_MODEL`, `WORK_REPORT_CHUNK_CHARS`, `WORK_REPORT_MAX_MESSAGES`, `WORK_REPORT_TIMEOUT_SECONDS`. `opencode_go` uses `OPENCODE_GO_*`; confirm non-coding use is permitted before enabling Go.
 
 ## Common Debug Entry Points
 

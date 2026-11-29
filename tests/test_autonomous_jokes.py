@@ -82,6 +82,30 @@ class AutonomousJokeStorageTests(unittest.IsolatedAsyncioTestCase):
             job_id=second.job_id, lease_token=second.lease_token or "", source_message_id=None
         )).status, "no_joke")
 
+    async def test_winner_that_ages_out_before_commit_does_not_earn_points(self) -> None:
+        cutoff = NOW + timedelta(seconds=1)
+        await self.save(1)
+        await self.store.plan_autonomous_joke_jobs(
+            allowed_chat_ids=set(), block_messages=1, partial_min_messages=1,
+            max_block_age=timedelta(hours=24), now=NOW,
+        )
+        claimed = await self.store.claim_due_joke_job(
+            worker_id="test", now=NOW, lease_seconds=300, source_since=NOW,
+        )
+        autonomous = await self.store.finalize_autonomous_joke_job(
+            job_id=claimed.job_id, lease_token=claimed.lease_token, source_message_id=1,
+            source_since=cutoff, awarded_at=cutoff,
+        )
+        self.assertEqual(autonomous.status, "source_invalid")
+        manual = await self.store.award_unique_joke(
+            chat_id=1, source_message_id=1, source_since=cutoff, awarded_at=cutoff,
+        )
+        self.assertEqual(manual.status, "ineligible")
+        self.assertIsNone(await self.store.get_point_balance(chat_id=1, participant_key="id:10"))
+        self.assertIsNone(await self.store.claim_due_joke_outbox(
+            worker_id="test", now=cutoff, lease_seconds=300,
+        ))
+
     async def test_terminal_finalize_replays_canonical_result_and_uses_saved_period(self) -> None:
         await self.save(1, created_at=NOW)
         await self.store.plan_autonomous_joke_jobs(

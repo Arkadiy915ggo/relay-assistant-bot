@@ -17,11 +17,11 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import ReplyParameters
+from aiogram.filters import Command, CommandObject
+from aiogram.types import FSInputFile, Message, ReplyParameters
+
 from tg_summary_bot.chat_search import SELF_SEARCH_RE, is_chat_search_request, source_link
 from tg_summary_bot.semantic_search import semantic_search
-from aiogram.filters import Command
-from aiogram.types import FSInputFile, Message
 
 from tg_summary_bot.addressing import remove_aliases_from_text, split_aliases
 from tg_summary_bot.autonomous_jokes import AutonomousJokeWorker, log_worker_failure
@@ -29,7 +29,7 @@ from tg_summary_bot.assistant import ChatAssistant
 from tg_summary_bot.casino import (
     CASINO_STAKE, CasinoStake, CasinoTrigger, bot_request_casino_trigger, parse_casino_stake, slot_result,
 )
-from tg_summary_bot.config import Settings, load_settings
+from tg_summary_bot.config import DEFAULT_JOKE_MAX_SOURCE_AGE, Settings, load_settings
 from tg_summary_bot.image_recognizer import ImageRecognizer
 from tg_summary_bot.intent_router import (
     IntentRoute,
@@ -64,6 +64,8 @@ from tg_summary_bot.transcriber import FasterWhisperTranscriber
 from tg_summary_bot.transcript_formatter import TranscriptFormatter
 from tg_summary_bot.video_recognizer import VideoRecognizer
 from tg_summary_bot.web_search import WikipediaSearchClient, format_wiki_results
+from tg_summary_bot.work_reports import WorkReporter, WorkReportWorker, log_report_worker_failure
+from tg_summary_bot.work_tasks import MAX_INPUT_CHARS, InsufficientTaskContext, WorkTaskCreator
 from tg_summary_bot.youtube import (
     YouTubeDownloadError,
     download_youtube_video,
@@ -1023,6 +1025,7 @@ async def create_dispatcher(
     joke_selector: JokeSelector | None = None,
     speech_synthesizer: SpeechSynthesizer | None = None,
     voice_registry: VoiceRegistry | None = None,
+    work_task_creator: WorkTaskCreator | None = None,
 ) -> Dispatcher:
     dp = ChatOrderedDispatcher()
     profile_refresh_tasks: set[asyncio.Task[None]] = set()
@@ -1286,10 +1289,69 @@ async def create_dispatcher(
         _bot_id, _username, fallback_name = await cached_bot_identity(bot)
         return f"id:{bot_id}", aliases[0].alias if aliases else fallback_name
 
+    def work_tasks_allowed(chat_id: int) -> bool:
+        return (
+            work_task_creator is not None
+            and settings.work_tasks_enabled
+            and chat_id in settings.work_task_chat_ids
+            and is_allowed(settings, chat_id)
+        )
+
+    @dp.message(Command("create"))
+    async def create_command(message: Message, command: CommandObject) -> None:
+        if not work_tasks_allowed(message.chat.id):
+            return
+        args = (command.args or "").split(maxsplit=1)
+        request = args[1].strip() if len(args) > 1 else ""
+        source = message.reply_to_message
+        reply = (source.text or source.caption or "").strip() if source else ""
+        if not args or args[0].casefold() != "task" or not (request or reply):
+            await reply_logged(message, "Использование: `/create task <что сделать>` "
+                               "или `/create task` в ответ на сообщение с описанием.")
+            return
+        if len(request) > MAX_INPUT_CHARS:
+            await reply_logged(message, f"Описание задачи должно быть не длиннее {MAX_INPUT_CHARS} символов.")
+            return
+        assert work_task_creator is not None
+        try:
+            result = await work_task_creator.create(message, request, reply[:MAX_INPUT_CHARS])
+        except InsufficientTaskContext:
+            await reply_logged(message, "Не хватило сведений для задачи. Уточните, что нужно сделать.")
+            return
+        except Exception as exc:
+            logging.warning("Work task creation failed chat_id=%s error_type=%s",
+                            message.chat.id, type(exc).__name__)
+            await reply_logged(message, "Не удалось создать задачу. Попробуйте позже.")
+            return
+        if result.status == "write_failed":
+            await reply_logged(message, f"Задача №{result.number} сохранена в базе, но не удалось записать файл.")
+        elif result.status == "upload_not_started":
+            await reply_logged(message, f"Файл задачи №{result.number} сохранён, "
+                               "но отправка не началась: не удалось сохранить состояние в базе.")
+        elif result.status == "upload_failed":
+            await reply_logged(message, f"Файл задачи №{result.number} сохранён, "
+                               "но не удалось подтвердить отправку в Telegram.")
+        elif result.status == "upload_uncertain":
+            await reply_logged(message, f"Для задачи №{result.number} уже была начата отправка, "
+                               "но её результат не сохранён. Проверьте чат: повторная отправка "
+                               "заблокирована, чтобы не создать дубликат.")
+        elif result.status == "upload_record_failed":
+            pin_note = "и закреплена" if result.pinned else "но не закреплена; закрепите файл вручную"
+            await reply_logged(message, f"Задача №{result.number} отправлена {pin_note}. "
+                               "Не удалось сохранить ID отправленного сообщения в базе. "
+                               "Повторная отправка этой задачи заблокирована, чтобы не создать дубликат.")
+        elif result.status == "pin_failed":
+            await reply_logged(message, f"Задача №{result.number} отправлена, но не закреплена. "
+                               "Проверьте права бота или закрепите файл вручную.")
+
     @dp.message(Command("start", "help"))
     async def help_command(message: Message) -> None:
         if not is_allowed(settings, message.chat.id):
             return
+        work_task_help = (
+            "`/create task <описание>` — создать, отправить и закрепить задачу\n"
+            if work_tasks_allowed(message.chat.id) else ""
+        )
         await answer_logged(
             message,
             "I store new text messages from this chat and produce short summaries.\n\n"
@@ -1299,6 +1361,7 @@ async def create_dispatcher(
             "`/summary 7d` - last 7 days\n"
             "`/summary today` - today in UTC\n"
             "`/search [period] <слова>` — найти сообщение в этом чате\n"
+            f"{work_task_help}"
             "`/balance` - your joke points in this chat\n"
             "`/top` - top joke points in this chat\n"
             "`/casino [stake|all]` - spin for chat points; default stake: 10\n"
@@ -1512,6 +1575,7 @@ async def create_dispatcher(
             f"tracing_capture_content: `{tracing_status().capture_content}`\n"
             f"autonomous_jokes_enabled: `{settings.autonomous_jokes_enabled}`\n"
             f"autonomous_jokes_shadow_mode: `{settings.autonomous_jokes_shadow_mode}`\n"
+            f"joke_max_source_age: `{settings.joke_max_source_age}`\n"
             f"autonomous_jokes_run_interval: `{settings.autonomous_jokes_run_interval}`\n"
             f"autonomous_jokes_next_run_at: `{await store.get_autonomous_joke_next_run_at() or 'not scheduled'}`\n"
             f"autonomous_jokes_max_jobs_per_run: `{settings.autonomous_jokes_max_jobs_per_run}`\n"
@@ -1791,9 +1855,10 @@ async def create_dispatcher(
 
         now = datetime.now(timezone.utc)
         since = now - period
+        joke_max_age = getattr(settings, "joke_max_source_age", DEFAULT_JOKE_MAX_SOURCE_AGE)
         snapshot_boundary = await store.get_eligible_snapshot_boundary(
             chat_id=message.chat.id,
-            since=since,
+            since=max(since, now - joke_max_age),
         )
         wait_message = await answer_logged(message, "Collecting messages and building summary...")
         use_memory = should_use_memory(period, chat_memory)
@@ -1890,7 +1955,9 @@ async def create_dispatcher(
             joke_section = "Лучшая шутка: отключено для этого чата."
         elif autonomous_enabled:
             selector_status = "autonomous_read_only"
-            job = await store.get_latest_autonomous_award(chat_id=message.chat.id, since=since)
+            job = await store.get_latest_autonomous_award(
+                chat_id=message.chat.id, since=max(since, datetime.now(timezone.utc) - joke_max_age),
+            )
             if job and job.winner_participant_name and job.winner_source_text is not None:
                 joke_section = render_best_joke_section(
                     winner_name=job.winner_participant_name,
@@ -1910,9 +1977,10 @@ async def create_dispatcher(
                         selection = await joke_selector.choose(
                             store,
                             chat_id=message.chat.id,
-                            since=since,
+                            since=max(since, datetime.now(timezone.utc) - joke_max_age),
                             boundary=snapshot_boundary,
                             exclude_message_id=exclude_message_id,
+                            max_source_age=joke_max_age,
                         )
                     finally:
                         await joke_selector.unload()
@@ -1924,6 +1992,7 @@ async def create_dispatcher(
                         award = await store.award_unique_joke(
                             chat_id=message.chat.id,
                             source_message_id=selection.winner.message_id,
+                            source_since=max(since, datetime.now(timezone.utc) - joke_max_age),
                         )
                     except Exception:  # noqa: BLE001
                         logging.exception("Joke award persistence failed chat_id=%s", message.chat.id)
@@ -1936,6 +2005,8 @@ async def create_dispatcher(
                                 winner_text=award.source_text,
                                 award_status=award.status,
                             )
+                        elif award.status == "ineligible":
+                            joke_section = render_best_joke_section()
             except Exception:  # noqa: BLE001
                 selector_status = "error"
                 logging.exception("Joke selection failed chat_id=%s", message.chat.id)
@@ -3583,6 +3654,11 @@ async def create_dispatcher(
     async def save_channel_post(message: Message) -> None:
         await save_incoming_message(settings, store, message)
 
+    @dp.message(F.forum_topic_created | F.forum_topic_edited)
+    async def save_forum_topic_event(message: Message) -> None:
+        if is_allowed(settings, message.chat.id):
+            await save_message_topic(store, message)
+
     @dp.message(F.text | F.caption)
     async def save_regular_message(message: Message, bot: Bot) -> None:
         if has_bot_command_entity(message) or (message.text and message.text.startswith("/")):
@@ -3697,6 +3773,24 @@ async def save_incoming_video(settings: Settings, store: MessageStore, message: 
     )
 
 
+async def save_message_topic(store: MessageStore, message: Message) -> int | None:
+    thread_id = getattr(message, "message_thread_id", None)
+    if not thread_id and getattr(message, "forum_topic_created", None):
+        thread_id = message.message_id
+    if not thread_id and getattr(message.chat, "is_forum", False):
+        thread_id = 1  # Telegram's General topic.
+    if thread_id:
+        event = getattr(message, "forum_topic_created", None) or getattr(message, "forum_topic_edited", None)
+        from_root = False
+        root = getattr(message, "reply_to_message", None)
+        if event is None and root and root.message_id == thread_id:
+            event = getattr(root, "forum_topic_created", None)
+            from_root = True
+        if event and event.name:
+            await store.save_forum_topic(message.chat.id, thread_id, event.name, overwrite=not from_root)
+    return thread_id
+
+
 async def save_message_text(
     settings: Settings,
     store: MessageStore,
@@ -3711,6 +3805,7 @@ async def save_message_text(
     limit = settings.max_message_chars if limit_chars is None else limit_chars
     text = " ".join(text.split())[:limit]
     sender_id, name = sender_name(message)
+    thread_id = await save_message_topic(store, message)
     await store.save_message(
         chat_id=message.chat.id,
         message_id=message.message_id,
@@ -3726,6 +3821,7 @@ async def save_message_text(
         ),
         origin=origin,
         kind=kind,
+        message_thread_id=thread_id,
         replace=replace_existing,
     )
 
@@ -4025,6 +4121,10 @@ async def run_bot(settings: Settings) -> None:
         else None
     )
     gpu_lock = asyncio.Lock()
+    work_task_creator = (
+        WorkTaskCreator.from_settings(settings, store, gpu_lock)
+        if settings.work_tasks_enabled and settings.work_task_chat_ids else None
+    )
 
     dp = await create_dispatcher(
         settings,
@@ -4041,10 +4141,24 @@ async def run_bot(settings: Settings) -> None:
         gpu_lock,
         intent_router,
         joke_selector,
+        work_task_creator=work_task_creator,
     )
 
     logging.info("Bot started with LLM provider: %s", settings.resolved_llm_provider)
     worker_task: asyncio.Task[None] | None = None
+    report_task: asyncio.Task[None] | None = None
+    if settings.work_reports_enabled and settings.work_report_chat_ids:
+        report_worker = WorkReportWorker(
+            settings=settings, store=store, bot=bot, gpu_lock=gpu_lock,
+            reporter=WorkReporter(build_llm_client(
+                settings, provider=settings.work_report_provider,
+                model=settings.work_report_model or None,
+                num_predict=settings.work_report_max_output_tokens,
+                max_output_tokens=settings.work_report_max_output_tokens,
+            ), settings.work_report_chunk_chars),
+        )
+        report_task = asyncio.create_task(report_worker.run())
+        report_task.add_done_callback(log_report_worker_failure)
     if settings.autonomous_jokes_enabled:
         autonomous_selector = JokeSelector(
             build_llm_client(settings, model=settings.autonomous_joke_judge_model or None,
@@ -4065,6 +4179,9 @@ async def run_bot(settings: Settings) -> None:
             tasks_concurrency_limit=POLLING_CONCURRENCY_LIMIT,
         )
     finally:
+        if report_task:
+            report_task.cancel()
+            await asyncio.gather(report_task, return_exceptions=True)
         if worker_task:
             stop_event.set()
             worker_task.cancel()

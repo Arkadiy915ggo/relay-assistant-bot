@@ -6,6 +6,7 @@ A safe Telegram bot that stores new chat messages and produces short AI summarie
 
 - stores new text messages and media captions in SQLite;
 - creates summaries with `/summary 24h`, `/summary 7d`, `/summary today`;
+- optionally sends daily work-topic reports as locally saved Markdown documents;
 - compares summaries from multiple Ollama models with `/compare 10m`;
 - optionally awards `+10` chat-scoped virtual points from durable autonomous joke blocks;
 - shows personal joke points with `/balance` and a deterministic top-10 with `/top`;
@@ -485,10 +486,20 @@ leaderboard refreshes are sent only to currently allowed chats.
 
 With `AUTONOMOUS_JOKES_ENABLED=false` (the default), a successful `/summary` keeps the legacy manual
 selector and can award one verified joke. When enabled, a durable worker creates non-overlapping blocks
-of 50 eligible messages, or aged 5-49-message blocks after 3 days. Each block has zero or one winner
+of 50 eligible messages, or 5–49-message blocks after waiting up to 24 hours for more messages.
+Each block has zero or one winner
 worth `+10`; shadow mode records selections without changing balances or Telegram messages. Enabled
 `/summary` is read-only and renders an already committed autonomous result when available. `/compare`
 never selects jokes or changes balances.
+
+`JOKE_MAX_SOURCE_AGE=48h` limits candidates by the original message timestamp, not by when
+the job was queued. This is a rolling window: the worker skips all-stale jobs (including
+retries after restart) and judges only the fresh messages of mixed blocks. It does not reach
+further back when the chat is quiet. `/summary` uses the shorter of its requested period
+and this window for the joke section only; the summary itself still covers the requested period.
+`AUTONOMOUS_JOKES_MAX_BLOCK_AGE` is the wait before a partial block can run, not a freshness
+limit. The effective wait is capped at half of `JOKE_MAX_SOURCE_AGE` so partial blocks
+can be judged before their messages expire. `/stats` shows the configured source age.
 
 Before a selected winner can earn points, a separate qualification call checks only its
 visible text. It must identify wordplay, irony, absurdity, a punchline, or a comic comparison
@@ -507,8 +518,9 @@ up to `AUTONOMOUS_JOKES_MAX_JOBS_PER_RUN=4` ready jobs. The first nonempty run c
 after startup grace; empty queues and a busy GPU do not consume the interval. Admission
 is persisted atomically with the first job claim, so restarting does not reset it.
 Retries also wait for a scheduled run, even when their individual backoff has elapsed.
-Busy chats may accumulate a backlog at these conservative defaults; increase the job
-limit or shorten the run interval if faster processing is needed.
+Busy chats may accumulate a backlog at these conservative defaults; unprocessed messages
+age out rather than turning into old-joke awards. Increase the job limit or shorten the
+run interval if faster processing is needed.
 
 The autonomous judge accepts up to 50 candidates per prompt within the existing character
 budget: a short 50-message block needs one selection plus one qualification, rather than
@@ -537,8 +549,9 @@ retired as `skipped` with `announcement_expired`; **earned points and ledger row
 removed or awarded again**. Fresh notices take priority and are delivered before unrelated
 model selection work. Notices include the original award time in UTC, so delivery time is
 not presented as a new credit. Up to ten expired notices are retired per delivery pass,
-with at most one actual Telegram action per pass. A newly awarded aged-message block can
-still be announced: freshness is measured from award commitment, not source-message age.
+with at most one actual Telegram action per pass. A notice is also skipped as
+`announcement_source_expired` if the original joke is outside `JOKE_MAX_SOURCE_AGE`,
+even if the award itself was recent.
 Allowlisted/disabled-chat, shadow, activation and action-pause policies continue to apply;
 paused notices are assessed for expiry only when their delivery is enabled again. Existing
 pending notices use this policy after the bot restarts; no schema migration is needed.
@@ -546,7 +559,7 @@ pending notices use this policy after the bot restarts; no schema migration is n
 `AUTONOMOUS_JOKE_ANNOUNCE_BACKLOG=false` additionally prevents startup catch-up bursts:
 notices for awards committed **before the current worker started** are skipped as
 `announcement_before_worker_start`, even when they are less than 24 hours old. Awards
-committed after startup can be announced normally, including newly processed aged blocks.
+committed after startup can be announced normally if the source message is still fresh.
 The cutoff is per worker instance, independent of the durable first-activation boundary.
 Points, past awards, leaderboard updates and casino decisions are unchanged. Set backlog
 to true only when catch-up delivery is wanted; the age limit still applies. Chat/access,
@@ -573,7 +586,7 @@ startup grace, poll and lease intervals, optional `AUTONOMOUS_JOKE_JUDGE_MODEL`,
 `BOT_AUTO_CASINO_CHANCE`; `.env.example` documents all defaults and validation.
 
 Both `.env.example` and `.env.ollama.example` use 50-message blocks, a 5-message partial minimum,
-and a 3-day maximum age. Activation-point initialization and initial backfill are retried after
+and a 24-hour partial-block wait. Activation-point initialization and initial backfill are retried after
 transient storage errors; an unexpected worker task failure is reported in the bot log.
 
 Only new rows with explicit provenance can be candidates: incoming text, incoming captions, incoming
@@ -1252,6 +1265,7 @@ AI participant with useful skills, growing into a configurable builder of chat p
 voices, capabilities, and introductory prompts; a formal work profile is one possible preset.
 The [pre-merge stabilization notes](relay-assistant-bot-doc/Features/05.5%20Pre-Merge%20Stabilization.md)
 describe the current reliability fixes and regression checks.
+
 ## Поиск сообщений в чате
 
 `/search [period] <слова>` ищет по сохранённой истории текущего разрешённого чата.
@@ -1286,3 +1300,187 @@ SQLite-триггеры поддерживают insert/update/delete. При о
 он не гарантирует нахождение любого пересказа и пока не использует embeddings.
 История до добавления бота недоступна,
 а сохранённый фрагмент удалённого сообщения может быть устаревшим.
+
+## Automatic work-chat reports
+
+This optional feature is separate from `/summary`. It produces Russian Markdown
+reports grouped by work topic, covering problems/blockers, explicit decisions,
+tasks (owner, deadline, status when stated), and open questions. The model is
+instructed to exclude jokes and personal/off-topic discussions and not invent facts.
+This filtering is model-based, so review report quality before relying on it.
+
+In forum groups, reports have separate `##` blocks for Telegram topics (for example,
+General, Art, Sound), each summarized independently so discussions from different
+topics are not mixed in the model input. Working subtopics and the usual sections
+appear inside each block. The 200-message threshold and source checkpoint still
+apply to the whole chat, not separately to each topic. Reports are uploaded to the
+chat without an explicit destination topic (normally General).
+
+Newly stored messages retain `message_thread_id`. Topic names are learned from
+topic creation/rename service messages and creation events attached to reply roots;
+an unknown name is shown as `Тема #<id>`, and General defaults to `General`.
+Previously stored messages have no topic metadata and appear under
+`Общий чат / тема не сохранена`; their original topic cannot be reconstructed from
+the existing stored text. Restarting migrates the schema without guessing topics.
+
+Example `.env` settings (replace the example chat ID):
+
+```dotenv
+WORK_REPORTS_ENABLED=true
+WORK_REPORT_CHAT_IDS=-1001234567890
+WORK_REPORT_CHAT_START_MESSAGE_IDS='{"-1001234567890":4544}'
+WORK_REPORT_MIN_MESSAGES=200
+WORK_REPORT_CHAT_MIN_MESSAGES='{"-1001234567890":100}'
+WORK_REPORT_HOUR=18
+WORK_REPORT_TIMEZONE=Europe/Moscow
+WORK_REPORT_PROVIDER=ollama
+WORK_REPORT_MODEL=
+WORK_REPORT_OUTPUT_DIR=data/work_reports
+```
+
+- Chat IDs are an explicit opt-in list; empty means **no chats**. The normal
+  `ALLOWED_CHAT_IDS` restriction also applies. Per-chat threshold overrides are optional.
+- Once daily at/after the configured hour, the worker checks for at least the
+  configured number of **new stored incoming text/caption/voice-transcript messages**.
+  The threshold counts all such messages, before model-based off-topic filtering.
+  Pure media without stored text, generated bot output and legacy/unclassified rows
+  do not count. The Bot API cannot supply history from before the bot joined.
+- `WORK_REPORT_CHAT_START_MESSAGE_IDS` optionally maps chat IDs to an **inclusive**
+  first message ID. For example, `4544` includes saved eligible messages with ID
+  4544 or greater, even if they are older than 24 hours; the exact ID need not
+  exist. To continue after a manual report ending at ID 4543, set 4544.
+  This initializes each chat's state only once. Changing or removing the setting
+  later does not reset existing progress, daily admission, or pending uploads.
+  Set it before the first run with work reports enabled for that chat.
+- Without an explicit start, initial activation starts with the preceding 24 hours. Skipped days do not advance
+  the source checkpoint: messages accumulate until the threshold is reached.
+  A skipped daily check is not retried later that same day. Startup after the
+  scheduled hour runs the current day's check; missed calendar days are not replayed.
+- At most `WORK_REPORT_MAX_MESSAGES` (default 5000) oldest unreported messages are
+  admitted in one daily range; the remainder carries forward to another day's check.
+  This must be at least every configured threshold. The admitted range is frozen
+  by its final source ID and split into independent documents of at most
+  `WORK_REPORT_MESSAGES_PER_DOCUMENT` messages (default 500). For example, 1351
+  messages produce documents of 500, 500 and 351 messages; there is no overall
+  merge across these documents. The threshold applies only to daily admission,
+  so even a final part with fewer than 200 messages is sent. Each document retains
+  the per-topic blocks and states its source ID range. Input and hierarchical merges are chunked using
+  `WORK_REPORT_CHUNK_CHARS` (default 18000). Each chat pass has a total timeout
+  (`WORK_REPORT_TIMEOUT_SECONDS`, default 1800), including waiting for the GPU.
+  `WORK_REPORT_MAX_OUTPUT_TOKENS` (default 32768) sets the output budget per
+  report model call, including partial extraction and final merges. For Ollama it
+  sets `num_predict`; for OpenAI/Go it sets `max_tokens`. Other bot functions keep
+  their existing limits. Truncated output is rejected without advancing the cursor.
+  Intermediate calls use a separate compact fact-note format instead of the final
+  report template. Each note is limited to one quarter of the chunk budget (4500
+  characters with the default settings), or half of a shorter input, with a minimum
+  budget of 128 characters. Oversized notes get one retry from the original input;
+  repeated violations fail with `notes_budget_exceeded`, preserving the checkpoint.
+  Notes are never mechanically clipped. Only the final call produces the full report.
+- Each Markdown document starts with `Коротко`: up to five bullets and 500
+  characters on decisions, next steps and blockers. `Подробный отчёт` follows
+  in the original per-topic format. The short section is generated separately
+  from the detailed report. The complete detailed report is checkpointed in the
+  outbox before the optional overview call; an overview timeout or shutdown
+  preserves it for delivery on the next worker pass, including on the same day.
+- The exact Markdown is persisted in a SQLite outbox, saved atomically under
+  `WORK_REPORT_OUTPUT_DIR/<chat_id>/work-report-<date>-<last-message-id>.md`, then
+  uploaded as a document to that same chat. Bot permissions must allow documents.
+  The source checkpoint advances only after a confirmed upload. No joke awards
+  or other `/summary` side effects run.
+- Delivered report ranges do not overlap: subsequent reports select only message
+  IDs after the last delivered range. Late transcripts saved under IDs in a closed
+  range are intentionally not included in later reports.
+- SQLite checkpoints survive restart. Generation failures retain the input for the
+  next daily check. Delivery failures retain the generated report and retry no
+  more than hourly from the actual upload-attempt time without another model call.
+  Pending delivery blocks another report for that chat; other chats continue.
+  Delivery of an older pending report advances only its source checkpoint, not
+  today's generation admission: today's scheduled check remains eligible.
+  Telegram offers no send-document
+  idempotency key, so a lost response after an accepted upload can cause a duplicate.
+  Run only **one bot process per database**.
+- One document is processed per chat per worker pass (60 seconds between passes),
+  with its own generation timeout. The checkpoint advances after each confirmed
+  upload, and remaining parts continue on later passes after the scheduled hour,
+  including after restart. Newly arriving messages beyond the frozen daily range
+  wait for the next daily admission. A failed generation at the same cursor is not
+  attempted again that day; completed parts are not regenerated. Upload retries
+  keep their existing hourly throttle and do not call the model again.
+- Local Ollama reports share the existing GPU lock; remote reports do not hold it.
+  `WORK_REPORT_PROVIDER` and `WORK_REPORT_MODEL` are independent of the normal bot
+  provider. Choose `openai` to use `OPENAI_*` (including a compatible base URL),
+  or `ollama` to use `OLLAMA_*`. Blank model selects the provider default.
+- Reports contain chat information, and the durable outbox temporarily contains
+  report text. Protect the database and output folder; no automatic report-file
+  retention/deletion is configured. Selecting a remote provider sends the chosen
+  chats' message text to that provider: get appropriate workplace consent first.
+
+### Work tasks: `/create task`
+
+Enable tasks independently of daily reports. To use both in the same chat,
+put the same chat ID in `WORK_TASK_CHAT_IDS` and `WORK_REPORT_CHAT_IDS`.
+`ALLOWED_CHAT_IDS` still applies; an empty `WORK_TASK_CHAT_IDS` enables no chats.
+
+```dotenv
+WORK_TASKS_ENABLED=true
+WORK_TASK_CHAT_IDS=-1001234567890
+# Optional; this is the default:
+WORK_TASK_OUTPUT_DIR=data/work_tasks
+```
+
+Examples:
+
+- `/create task Добавить проверку статуса синхронизации, ответственный @anna`
+- `/create task Найди в чате обсуждение таймаутов синхронизации и оформи задачу по итогам`
+- Reply to a message with `/create task` to use its text or caption as the description.
+
+If the command asks for chat history, the bot searches by topic terms in up to
+10,000 recent saved messages from this chat (across its topics). It cannot read
+messages absent from its database. Search scores the full saved message, then
+returns bounded excerpts around matches, including matches late in long messages.
+Tasks reuse `WORK_REPORT_PROVIDER` and
+`WORK_REPORT_MODEL`, including the provider's default model when the latter is
+blank. Tasks still have a separate output limit and can run with automatic
+reports disabled.
+With a remote provider the supplied description and selected excerpts are sent
+to that provider. Get appropriate workplace consent first.
+
+The bot numbers tasks separately per chat and keeps numbering in SQLite across
+restarts. It writes `1.md` or, for an explicitly named assignee, e.g.
+`2-@anna.md` under `WORK_TASK_OUTPUT_DIR/<chat_id>/`. The assignee also appears
+in the document. The bot replies with the file in the same chat/topic and tries
+to pin that document without a notification. The bot needs permission to send
+documents and pin messages. If sending or pinning fails, the local file is kept
+and the bot reports the failure; there is no background retry. Protect the
+database and task output directory, which contain work information.
+
+Before uploading a task the bot durably records the attempt. Once Telegram
+returns a message ID, recording that ID in SQLite is retried up to three times
+without resending the file. If all writes fail, the bot reports partial success
+and still tries to pin the known message. Replaying the same command message
+after an uncertain upload/DB outcome does not resend the document, even after a
+restart; check the chat manually. Sending a new command creates a new task.
+
+### OpenCode Go endpoint
+
+The `opencode_go` provider uses the documented OpenAI-compatible endpoint:
+`https://opencode.ai/inference/go/openai/v1/chat/completions`.
+Set `OPENCODE_GO_API_KEY` from the OpenCode Console, not a Telegram token or a
+ChatGPT credential. `OPENCODE_GO_BASE_URL` and `OPENCODE_GO_MODEL` are configurable.
+Requests identify this application and send a stable `x-opencode-session` header
+for the client lifetime; they do not impersonate OpenCode or execute a coding agent.
+
+**Eligibility caveat:** [Go's official documentation](https://opencode.ai/docs/go/)
+says it is designed for coding agents and clients should send typical coding-agent
+traffic. General chat reports and task generation may not be covered. Confirm this use with
+OpenCode before enabling it; use Ollama or an appropriate general-purpose API
+otherwise. Having a $10 subscription alone does not establish permission.
+
+If permitted, `glm-5.3-flash` is the economical default candidate: the currently
+documented $10 Go plan lists $0.15/M input tokens, $0.50/M output tokens and a $60
+monthly model allowance, with shorter-window limits. This is a cost-based starting
+point, not a quality benchmark; validate Russian report quality on your main
+machine. Model availability, prices and subscription limits can change. Go's
+**Extra Usage** can spend pay-as-you-go credit after the allowance is exhausted;
+disable it in the Console if you do not want overage spending.
