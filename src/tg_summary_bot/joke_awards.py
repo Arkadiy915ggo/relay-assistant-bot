@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
@@ -229,14 +229,28 @@ class JokeSelector:
         since: datetime,
         boundary: SnapshotBoundary,
         exclude_message_id: int | None = None,
+        max_source_age: timedelta | None = None,
     ) -> JokeSelectionResult:
+        def fresh_since() -> datetime:
+            return max(since, datetime.now(timezone.utc) - max_source_age) if max_source_age is not None else since
+
+        async def select_fresh(candidates: list[StoredMessage]) -> JokeSelection:
+            cutoff = fresh_since().astimezone(timezone.utc).isoformat()
+            candidates = [candidate for candidate in candidates if candidate.created_at >= cutoff]
+            return await self._select_from(candidates) if candidates else JokeSelection(False, None, "")
+
+        async def qualify_fresh(candidate: StoredMessage) -> JokeSelection:
+            if candidate.created_at < fresh_since().astimezone(timezone.utc).isoformat():
+                return JokeSelection(False, None, "")
+            return await self._qualify(candidate)
+
         cursor: SnapshotBoundary | None = None
         page_winners: list[StoredMessage] = []
         pages = 0
         while True:
             page = await store.get_eligible_snapshot_page(
                 chat_id=chat_id,
-                since=since,
+                since=fresh_since(),
                 boundary=boundary,
                 after=cursor,
                 row_limit=self.row_limit,
@@ -252,7 +266,7 @@ class JokeSelector:
             ]
             if candidates:
                 pages += 1
-                selection = await self._select_from(candidates)
+                selection = await select_fresh(candidates)
                 if not selection.valid:
                     return JokeSelectionResult("invalid", reason=selection.error, pages=pages)
                 if selection.has_joke:
@@ -268,7 +282,7 @@ class JokeSelector:
 
         if not page_winners:
             return JokeSelectionResult("none", pages=pages)
-        winner, reason, rounds, error = await self._run_tournament(page_winners)
+        winner, reason, rounds, error = await self._run_tournament_with(page_winners, select_fresh)
         if error:
             return JokeSelectionResult(
                 "invalid",
@@ -278,7 +292,7 @@ class JokeSelector:
             )
         if not winner:
             return JokeSelectionResult("none", pages=pages, tournament_rounds=rounds)
-        return await self._qualified_result(winner, pages=pages, rounds=rounds)
+        return await self._qualified_result(winner, pages=pages, rounds=rounds, qualify=qualify_fresh)
 
     async def choose_messages(
         self,

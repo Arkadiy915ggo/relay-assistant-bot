@@ -29,6 +29,7 @@ class AutonomousJokeWorkerTests(unittest.IsolatedAsyncioTestCase):
             autonomous_jokes_partial_min_messages=1,
             autonomous_jokes_max_block_age=timedelta(days=3),
             autonomous_jokes_initial_lookback=timedelta(days=7),
+            joke_max_source_age=timedelta(hours=48),
             autonomous_jokes_lease_seconds=900, autonomous_jokes_shadow_mode=False,
             autonomous_joke_announce=True, bot_auto_casino_enabled=False,
             bot_auto_casino_chance=0.25, autonomous_jokes_startup_grace_seconds=0.001,
@@ -250,10 +251,19 @@ class AutonomousJokeWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_awaited_once()
         self.assertEqual((await self.store.get_point_balance(chat_id=2, participant_key="id:10")).balance, 20)
 
-    async def test_old_source_with_fresh_award_can_be_announced(self):
-        await self.commit_award(1, self.now, source_age=timedelta(days=4))
-        await self.worker._run_outbox()
-        self.bot.send_message.assert_awaited_once()
+    async def test_old_source_with_fresh_award_is_not_announced(self):
+        job = await self.commit_award(1, self.now, source_age=timedelta(days=4))
+        self.settings.autonomous_joke_announce_backlog = True
+        with patch("tg_summary_bot.bot.refresh_pinned_leaderboard_for_chat", AsyncMock(return_value=True)):
+            await self.worker._run_outbox()
+        self.bot.send_message.assert_not_awaited()
+        self.assertEqual((await self.store.get_point_balance(chat_id=2, participant_key="id:10")).balance, 10)
+        async with aiosqlite.connect(self.store.database_path) as db:
+            async with db.execute(
+                "SELECT status,last_error_code FROM chat_joke_outbox WHERE job_id=? AND action='award_notification'",
+                (job.job_id,),
+            ) as cursor:
+                self.assertEqual(await cursor.fetchone(), ("skipped", "announcement_source_expired"))
 
     async def test_expiry_preserves_paused_chat_and_shadow_records(self):
         job = await self.commit_award(1, self.now - timedelta(days=40))
@@ -380,6 +390,86 @@ class AutonomousJokeWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.complete.await_count, 2)
         self.client.unload.assert_awaited_once()
         self.assertEqual((await self.store.get_point_balance(chat_id=2, participant_key="id:10")).balance, 10)
+
+    async def test_restart_ignores_old_retry_and_judges_only_fresh_parts_of_queue(self):
+        async with aiosqlite.connect(self.store.database_path) as db:
+            await db.execute(
+                "UPDATE autonomous_joke_state SET started_at=?",
+                ((self.now - timedelta(days=7)).isoformat(),),
+            )
+            await db.commit()
+        self.settings.autonomous_jokes_max_jobs_per_run = 4
+        self.settings.autonomous_jokes_shadow_mode = True
+        self.settings.joke_max_source_age = timedelta(hours=36)
+        for message_id, age in ((1, 40), (2, 40), (3, 0), (4, 40), (5, 0)):
+            await self.store.save_message(
+                chat_id=2, message_id=message_id, chat_type="group", sender_id=10, sender_name="Alice",
+                text=f"joke {message_id}", created_at=self.now - timedelta(hours=age),
+                reply_to_message_id=None, origin="incoming", kind="text",
+            )
+            if message_id in {1, 3}:
+                jobs = await self.store.plan_autonomous_joke_jobs(
+                    allowed_chat_ids={2}, block_messages=1 if message_id == 1 else 2,
+                    partial_min_messages=1, max_block_age=timedelta(days=3), now=self.now,
+                )
+                if message_id == 1:
+                    stale = await self.store.claim_due_joke_job(
+                        worker_id="previous", now=self.now, lease_seconds=900,
+                    )
+                    await self.store.retry_joke_job(
+                        job_id=stale.job_id, lease_token=stale.lease_token,
+                        error_code="timeout", next_attempt_at=self.now,
+                    )
+                else:
+                    mixed, = jobs
+
+        restarted = AutonomousJokeWorker(
+            settings=self.settings, store=MessageStore(self.store.database_path), selector=self.worker.selector,
+            bot=self.bot, gpu_lock=asyncio.Lock(),
+        )
+        await restarted.tick()
+
+        self.assertEqual(
+            [[candidate["target_message_id"] for candidate in json.loads(call.kwargs["user"])["candidates"]]
+             for call in self.client.complete.await_args_list],
+            [[3], [3], [5], [5]],
+        )
+        stored = await self.store.get_joke_job(stale.job_id)
+        self.assertEqual((stored.status, stored.attempt_count), ("retry", 1))
+        self.assertEqual((await self.store.get_joke_job(mixed.job_id)).winner_source_message_id, 3)
+        async with aiosqlite.connect(self.store.database_path) as db:
+            async with db.execute("SELECT source_message_id FROM chat_joke_job_items ORDER BY queue_id") as cursor:
+                self.assertEqual(await cursor.fetchall(), [(1,), (2,), (3,), (5,)])
+
+    async def test_candidate_that_ages_out_during_selection_is_not_qualified(self):
+        job = await self.plan_chat(2)
+        current = self.now
+        self.settings.joke_max_source_age = timedelta(minutes=10)
+
+        async def complete(**_):
+            nonlocal current
+            current = self.now + timedelta(minutes=11)
+            return '{"has_joke":true,"source_message_id":1,"reason":"winner"}'
+
+        self.client.complete.side_effect = complete
+        clock = SimpleNamespace(now=lambda tz: current, fromisoformat=datetime.fromisoformat)
+        with patch("tg_summary_bot.autonomous_jokes.datetime", clock):
+            await self.worker.tick()
+        self.client.complete.assert_awaited_once()
+        self.assertEqual((await self.store.get_joke_job(job.job_id)).status, "no_joke")
+        self.assertIsNone(await self.store.get_point_balance(chat_id=2, participant_key="id:10"))
+
+    async def test_legacy_partial_wait_is_shortened_so_fresh_jokes_can_be_judged(self):
+        self.settings.autonomous_jokes_block_messages = 50
+        self.settings.autonomous_jokes_shadow_mode = True
+        await self.store.save_message(
+            chat_id=2, message_id=1, chat_type="group", sender_id=10, sender_name="Alice",
+            text="test joke", created_at=self.now, reply_to_message_id=None, origin="incoming", kind="text",
+        )
+        clock = SimpleNamespace(now=lambda tz: self.now + timedelta(hours=25), fromisoformat=datetime.fromisoformat)
+        with patch("tg_summary_bot.autonomous_jokes.datetime", clock):
+            await self.worker.tick()
+        self.assertEqual(self.client.complete.await_count, 2)
 
     async def test_schedule_survives_restart_without_delaying_outbox(self):
         self.settings.allowed_chat_ids = set()
@@ -691,6 +781,7 @@ class AutonomousJokeWorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(activation.await_count, 2 if failing_step == "activation" else 1)
                 self.assertEqual(backfill.await_count, 2 if failing_step == "backfill" else 1)
                 self.assertEqual(backfill.await_args.kwargs["start_after"], self.start)
+                self.assertEqual(backfill.await_args.kwargs["lookback"], timedelta(hours=48))
                 self.worker.tick.assert_awaited_once()
 
     async def commit_live_job(self):
@@ -787,9 +878,11 @@ class AutonomousJokeConfigTests(unittest.TestCase):
         self.assertEqual(settings.autonomous_jokes_session_max_calls, 8)
         self.assertEqual(settings.autonomous_jokes_session_max_seconds, 120)
         self.assertEqual(settings.autonomous_jokes_max_validation_failures, 3)
+        self.assertEqual(settings.joke_max_source_age, timedelta(hours=48))
+        self.assertEqual(settings.autonomous_jokes_max_block_age, timedelta(hours=24))
         for name in ("AUTONOMOUS_JOKES_MAX_JOBS_PER_RUN", "AUTONOMOUS_JOKES_SESSION_MAX_CALLS",
                      "AUTONOMOUS_JOKES_SESSION_MAX_SECONDS", "AUTONOMOUS_JOKES_MAX_VALIDATION_FAILURES",
-                     "AUTONOMOUS_JOKES_RUN_INTERVAL"):
+                     "AUTONOMOUS_JOKES_RUN_INTERVAL", "JOKE_MAX_SOURCE_AGE"):
             with self.subTest(name=name), patch("tg_summary_bot.config.load_dotenv"), patch.dict(
                 "os.environ", {"TELEGRAM_BOT_TOKEN": "123:test", name: "0"}, clear=True,
             ), self.assertRaises((RuntimeError, ValueError)):

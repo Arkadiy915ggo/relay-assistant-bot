@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 
 
 DEFAULT_WIKI_USER_AGENT = "telegram-summary-bot/0.1 (https://github.com/Arkadiy915ggo/relay-assistant-bot)"
+DEFAULT_JOKE_MAX_SOURCE_AGE = timedelta(hours=48)
 
 
 def _csv_ints(value: str) -> set[int]:
@@ -168,6 +169,7 @@ class Settings:
     autonomous_jokes_session_max_calls: int = 8
     autonomous_jokes_session_max_seconds: int = 120
     autonomous_jokes_max_validation_failures: int = 3
+    joke_max_source_age: timedelta = DEFAULT_JOKE_MAX_SOURCE_AGE
     whisper_local_files_only: bool = True
     tracing_enabled: bool = False
     tracing_backend: str = "opik"
@@ -397,7 +399,7 @@ def load_settings() -> Settings:
         autonomous_jokes_block_messages=block_messages,
         autonomous_jokes_partial_min_messages=partial_min,
         autonomous_jokes_max_block_age=_duration(
-            os.getenv("AUTONOMOUS_JOKES_MAX_BLOCK_AGE", "3d"), name="AUTONOMOUS_JOKES_MAX_BLOCK_AGE"
+            os.getenv("AUTONOMOUS_JOKES_MAX_BLOCK_AGE", "24h"), name="AUTONOMOUS_JOKES_MAX_BLOCK_AGE"
         ),
         autonomous_jokes_initial_lookback=_duration(
             os.getenv("AUTONOMOUS_JOKES_INITIAL_LOOKBACK", "7d"), name="AUTONOMOUS_JOKES_INITIAL_LOOKBACK"
@@ -414,6 +416,7 @@ def load_settings() -> Settings:
         autonomous_jokes_session_max_calls=joke_limits["AUTONOMOUS_JOKES_SESSION_MAX_CALLS"],
         autonomous_jokes_session_max_seconds=joke_limits["AUTONOMOUS_JOKES_SESSION_MAX_SECONDS"],
         autonomous_jokes_max_validation_failures=joke_limits["AUTONOMOUS_JOKES_MAX_VALIDATION_FAILURES"],
+        joke_max_source_age=_duration(os.getenv("JOKE_MAX_SOURCE_AGE", "48h"), name="JOKE_MAX_SOURCE_AGE"),
         bot_auto_casino_enabled=_bool(os.getenv("BOT_AUTO_CASINO_ENABLED", "true"), default=True),
         bot_auto_casino_chance=chance,
         tts_enabled=_bool(os.getenv("TTS_ENABLED", "false")),
