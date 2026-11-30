@@ -38,8 +38,19 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
     def test_chat_examples_include_hard_sign_and_common_insults(self):
         self.assertEqual(
             swear_words("блин это разъёб) пидор еблан Уебок, разъебал и уёбки"),
-            {"разъёб": 1, "пидор": 1, "еблан": 1, "уебок": 1, "разъебал": 1, "уёбки": 1},
+            {"блин": 1, "разъёб": 1, "пидор": 1, "еблан": 1,
+             "уебок": 1, "разъебал": 1, "уёбки": 1},
         )
+
+    def test_dictionary_covers_the_agreed_word_list(self):
+        words = (
+            "хуй нахуй похуй нихуя дохуя охуеть охуенный хуёво хуйня "
+            "пизда пиздец пиздеть пиздёж пиздюк отпиздить спиздить "
+            "ебать ёбаный заебал заебись ебануться разъёб приебаться уёбок еблан долбоёб "
+            "блядь блять бля блядина блядский мудак мудила гандон сука засранец ублюдок пидор пидарас "
+            "блин чёрт капец хрен фигня зараза"
+        )
+        self.assertEqual(swear_words(words), dict.fromkeys(words.split(), 1))
 
     async def test_duplicates_and_restart_with_chat_and_user_isolation(self):
         counter = self.store.profanity
