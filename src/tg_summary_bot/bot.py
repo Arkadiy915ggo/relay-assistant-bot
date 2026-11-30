@@ -822,11 +822,12 @@ async def edit_text_logged(
 
 
 def discussion_topic(message: Message) -> int:
-    thread_id = getattr(message, "message_thread_id", None)
-    if thread_id:
-        return thread_id
     if getattr(message, "forum_topic_created", None):
         return message.message_id
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id and getattr(message, "is_topic_message", False):
+        return thread_id
+    # Telegram also sets message_thread_id for ordinary reply chains in General.
     return 1 if getattr(message.chat, "is_forum", False) else 0
 
 
@@ -864,7 +865,7 @@ async def deliver_discussion_text(
         responses.append(response)
         if post is not None:
             ok = await link_discussion_part(store, message, post, responses[0].message_id,
-                                            response.message_id, formatted=formatted and index == 0)
+                                            response.message_id, formatted=formatted)
             linked = linked and ok
     if not linked:
         await answer_logged(message, "Не все части удалось связать с источником для дальнейших ответов.")

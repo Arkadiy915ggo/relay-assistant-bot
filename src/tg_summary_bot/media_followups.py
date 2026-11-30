@@ -74,12 +74,13 @@ class MediaFollowups:
         """Bot replies resolve by delivery ID; originals select their newest result."""
         scope = (chat_id, topic_id)
         async with aiosqlite.connect(self.path) as db:
+            rows = []
             if delivered:
                 rows = await db.execute_fetchall("""SELECT post_id, result_id FROM media_discussion_posts
                     WHERE chat_id=? AND topic_id=? AND post_id=(
                         SELECT post_id FROM media_discussion_parts WHERE chat_id=? AND message_id=?)""",
                                                  (*scope, chat_id, message_id))
-            else:
+            if not rows:
                 rows = await db.execute_fetchall("""SELECT post_id, result_id FROM media_discussion_posts
                     WHERE chat_id=? AND topic_id=? AND source_id=? AND kind<>?
                     ORDER BY post_id DESC LIMIT 1""", (*scope, message_id, TEXT_SOURCE_KIND))

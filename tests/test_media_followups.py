@@ -25,13 +25,15 @@ class Message(FakeMessage):
         super().__init__(text, message_id=next(self.ids), sender_id=sender)
         self.reply_to_message = reply
         self.message_thread_id = topic
+        self.is_topic_message = topic is not None
         self.chat.id = chat
         self.chat.is_forum = True
         self.bot = SimpleNamespace(id=999)
         self.caption_entities = []
 
     async def answer(self, text, **kwargs):
-        response = Message(text, sender=999, topic=self.message_thread_id, chat=self.chat.id)
+        topic = self.message_thread_id if self.is_topic_message else None
+        response = Message(text, sender=999, topic=topic, chat=self.chat.id)
         self.answers.append(response)
         return response
 
@@ -353,6 +355,37 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Ответ модели", answer.text)
             download.assert_awaited_once()
 
+    async def test_slash_video_links_to_the_message_that_supplied_the_url(self):
+        source = Message("https://youtu.be/example")
+        for request, original in (
+            (Message("/video", reply=source), source),
+            (Message("/video https://youtu.be/other"), None),
+        ):
+            path = self.path.parent / "youtube.mp4"
+            path.touch()
+            with patch.object(bot, "download_youtube_video", new=AsyncMock(
+                return_value=SimpleNamespace(path=path, title="YouTube источник", duration=3),
+            )):
+                await self.call("video_command", request)
+            await self.call("ask_command", Message("/ask Что думаешь?", reply=original or request))
+            self.assertIn("YouTube источник", self.llm.complete.call_args.kwargs["user"])
+
+    async def test_general_replies_use_same_topic_despite_different_raw_thread_ids(self):
+        source = Message(topic=None)
+        source.photo = [SimpleNamespace(file_id="photo", width=4, height=4, file_size=20)]
+        request = Message("/ocr", reply=source, topic=None)
+        request.message_thread_id = source.message_id
+        [result] = await self.call("image_command", request)
+        self.assertIn("Красный зонт", result.text)
+        followup = Message("Лис, что думаешь?", reply=result, topic=None)
+        followup.message_thread_id = result.message_id
+        await self.call("save_regular_message", followup)
+        self.assertIn("Красный зонт", self.llm.complete.call_args.kwargs["user"])
+        recognition = await self.store.media_followups.resolve(
+            1, 1, source.message_id, delivered=False, sender_id=7,
+        )
+        self.assertEqual(recognition.content, "Красный зонт")
+
     async def test_failed_recognition_does_not_answer_from_unrelated_context(self):
         source = Message()
         source.video = SimpleNamespace(file_id="video", duration=600, file_size=10,
@@ -373,17 +406,37 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
             self.settings, self.store, None, ChatAssistant(self.llm, 8000), None, self.image, meme,
             self.video, self.wiki, self.whisper, self.formatter, asyncio.Lock(), self.router,
         )
-        self.router.route.return_value = IntentRoute("meme")
         source = Message()
         source.photo = [SimpleNamespace(file_id="photo", width=4, height=4, file_size=20)]
+        await self.call("image_command", Message("/ocr", reply=source))
+        self.router.route.return_value = IntentRoute("meme")
         request = Message("Лис, сделай мем", reply=source)
         request.reply_photo = AsyncMock(return_value=Message(sender=999))
         with patch.object(Message, "delete", new=AsyncMock(), create=True):
             await self.call("save_regular_message", request)
         request.reply_photo.assert_awaited_once()
         meme.generate_caption.assert_awaited_once()
-        self.image.recognize.assert_not_awaited()
+        self.image.recognize.assert_awaited_once()
         self.llm.complete.assert_not_awaited()
+
+    async def test_bot_original_can_resolve_by_source_id(self):
+        source = Message(sender=999)
+        source.photo = [SimpleNamespace(file_id="meme", width=4, height=4, file_size=20)]
+        await self.call("image_command", Message("/ocr", reply=source))
+        await self.call("ask_command", Message("/ask Что думаешь?", reply=source))
+        self.assertIn("Красный зонт", self.llm.complete.call_args.kwargs["user"])
+
+    async def test_delivered_result_takes_priority_over_new_recognition_of_same_message(self):
+        source = Message()
+        source.photo = [SimpleNamespace(file_id="photo", width=4, height=4, file_size=20)]
+        [result] = await self.call("image_command", Message("/ocr", reply=source))
+        post_id = Message(sender=999).message_id
+        await self.store.media_followups.record_part(
+            1, 11, post_id, post_id, DiscussionPost("Изображение", "Другой текст", source_id=result.message_id),
+        )
+        _, prompt = await self.follow(result)
+        self.assertIn("Красный зонт", prompt)
+        self.assertNotIn("Другой текст", prompt)
 
     async def test_formatted_transcript_links_new_parts_without_retranscription(self):
         self.formatter = SimpleNamespace(format=AsyncMock(return_value="Исправленный текст " + "в" * 4100),
@@ -408,6 +461,31 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Исправленный текст", prompt)
             self.assertNotIn("Купи молоко", prompt)
         self.whisper.transcribe.assert_awaited_once()
+
+    async def test_later_formatted_part_updates_context_if_first_sqlite_write_fails(self):
+        self.whisper.transcribe.return_value = "Сырой текст " + "а" * 4100
+        self.formatter = SimpleNamespace(format=AsyncMock(return_value="Исправленный текст " + "в" * 4100),
+                                         unload=AsyncMock(), model_name="fake")
+        await self.restart()
+        source = Message()
+        source.voice = SimpleNamespace(file_id="voice", duration=1)
+        record_part = self.store.media_followups.record_part
+
+        async def fail_first_edit(chat_id, topic_id, post_id, message_id, post, *, formatted=False):
+            if formatted and post_id == message_id:
+                raise sqlite3.OperationalError("temporary write failure")
+            await record_part(chat_id, topic_id, post_id, message_id, post, formatted=formatted)
+
+        with patch.object(self.store.media_followups, "record_part", side_effect=fail_first_edit), \
+                patch.object(bot.asyncio, "create_task") as create, self.assertLogs(level="ERROR"):
+            await self.call("transcribe_audio_message", source)
+            await create.call_args.args[0]
+        first, second, warning = source.answers
+        self.assertIn("Не все части удалось связать", warning.text)
+        for part in (first, second):
+            _, prompt = await self.follow(part)
+            self.assertIn("Исправленный текст", prompt)
+            self.assertNotIn("Сырой текст", prompt)
 
     async def test_partial_delivery_and_failed_sqlite_do_not_resend(self):
         request = Message()
