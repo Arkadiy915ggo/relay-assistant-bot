@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,12 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
             "блин чёрт капец хрен фигня зараза"
         )
         self.assertEqual(swear_words(words), dict.fromkeys(words.split(), 1))
+
+    def test_split_skips_indented_empty_chunk_between_long_tokens(self):
+        prefix = "а" * 3899
+        token = "б" * 4000
+        parts = split_telegram_text(f"{prefix}\n  {token}", keep_words=True)
+        self.assertEqual(parts, [prefix, token[:3900], token[3900:]])
 
     async def test_duplicates_and_restart_with_chat_and_user_isolation(self):
         counter = self.store.profanity
@@ -123,6 +130,32 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
         await worker.refresh(-100)
         self.assertTrue((await counter.scoreboard(-100)).pinned)
 
+    async def test_confirmed_scoreboard_send_retries_sqlite_before_posting_again(self):
+        counter = self.store.profanity
+        await counter.record(-100, 10, 7, "Саша", "бля")
+        telegram = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)),
+            edit_message_text=AsyncMock(), pin_chat_message=AsyncMock(),
+        )
+        worker = ProfanityBoardWorker(counter, telegram, {-100})
+        with patch.object(counter, "published", side_effect=sqlite3.OperationalError("locked")) as write:
+            for _ in range(2):
+                with self.assertRaises(sqlite3.OperationalError):
+                    await worker.refresh(-100)
+            self.assertEqual(write.await_count, 2)
+            telegram.send_message.assert_awaited_once()
+            telegram.pin_chat_message.assert_not_awaited()
+
+        await counter.record(-100, 11, 7, "Саша", "пиздец")
+        await worker.refresh(-100)
+        telegram.send_message.assert_awaited_once()
+        telegram.edit_message_text.assert_awaited_once()
+        self.assertEqual(telegram.edit_message_text.call_args.kwargs["message_id"], 55)
+        self.assertIn("Саша — 2", telegram.edit_message_text.call_args.kwargs["text"])
+        telegram.pin_chat_message.assert_awaited_once_with(chat_id=-100, message_id=55, disable_notification=True)
+        board = await counter.scoreboard(-100)
+        self.assertEqual((board.message_id, board.published_revision, board.pinned), (55, 2, True))
+
     async def test_dispatch_counts_human_text_and_captions_only_in_enabled_chats(self):
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:fake", "PROFANITY_CHAT_IDS": "-100,-300",
                                      "ALLOWED_CHAT_IDS": "-100,-200"}, clear=True), \
@@ -155,13 +188,17 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
             await dp.feed_update(telegram, update(4, text="Бля", chat_id=-200))
             await dp.feed_update(telegram, update(5, text="Бля", chat_id=-300))
             await dp.feed_update(telegram, update(6, text="/unknown бля"))
+            await dp.feed_update(telegram, update(9, text="Блин, а /stats работает?", entities=[
+                {"type": "bot_command", "offset": 8, "length": 6},
+            ]))
             await dp.feed_update(telegram, update(7, text="/swears"))
             await dp.feed_update(telegram, update(8, text="/swears", reply_to_message={
                 "message_id": 2, "date": 1700000000, "chat": {"id": -100, "type": "supergroup"},
                 "from": {"id": 8, "first_name": "Участник 8", "is_bot": False},
             }))
         rendered, personal = (call.args[1].text for call in replies.await_args_list)
-        self.assertIn("Участник 7 — 2", rendered)
+        self.assertIn("Участник 7 — 3", rendered)
+        self.assertIn("«блин» ×1", rendered)
         self.assertIn("«разъёб» ×2", rendered)
         self.assertIn("Участник 8 — 1", rendered)
         self.assertIn("«бля» ×1", personal)

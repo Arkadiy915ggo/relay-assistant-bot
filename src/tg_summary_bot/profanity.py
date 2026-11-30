@@ -166,6 +166,7 @@ class ProfanityBoardWorker:
         self.bot = bot
         self.chat_ids = chat_ids
         self.pin_retry_at: dict[int, float] = {}
+        self.pending_posts: dict[int, tuple[int, int]] = {}
 
     async def run(self) -> None:
         while True:
@@ -179,6 +180,10 @@ class ProfanityBoardWorker:
     async def refresh(self, chat_id: int) -> None:
         if chat_id not in self.chat_ids:
             return
+        # A confirmed Telegram send can outlive a failed SQLite commit.
+        # Persist that receipt before deciding whether a new post is needed.
+        if chat_id in self.pending_posts:
+            await self._save_pending_post(chat_id)
         board = await self.store.scoreboard(chat_id)
         if not board.revision:
             return
@@ -195,7 +200,9 @@ class ProfanityBoardWorker:
             response = await self.bot.send_message(chat_id, board.render())
             message_id, pinned = response.message_id, False
             self.pin_retry_at.pop(chat_id, None)
-        if message_id != board.message_id or board.revision != board.published_revision:
+            self.pending_posts[chat_id] = (board.revision, message_id)
+            await self._save_pending_post(chat_id)
+        elif board.revision != board.published_revision:
             await self.store.published(chat_id, board.revision, message_id, pinned=pinned)
         if not pinned and time.monotonic() >= self.pin_retry_at.get(chat_id, 0):
             try:
@@ -207,3 +214,8 @@ class ProfanityBoardWorker:
                 self.pin_retry_at[chat_id] = time.monotonic() + 600
                 return
             await self.store.published(chat_id, board.revision, message_id, pinned=True)
+
+    async def _save_pending_post(self, chat_id: int) -> None:
+        revision, message_id = self.pending_posts[chat_id]
+        await self.store.published(chat_id, revision, message_id, pinned=False)
+        del self.pending_posts[chat_id]

@@ -256,6 +256,7 @@ def split_telegram_text(text: str, limit: int = 3900, *, keep_words: bool = Fals
             current = ""
     if current:
         chunks.append(current.rstrip())
+    chunks = [chunk for chunk in chunks if chunk]
     return chunks or [text[:limit]]
 
 
@@ -1056,7 +1057,7 @@ async def create_dispatcher(
             user = message.from_user
             text = message.text or message.caption or ""
             if (message.chat.id in swear_chats and user and not user.is_bot and message.sender_chat is None
-                    and text and not text.startswith("/") and not has_bot_command_entity(message)):
+                    and text and not text.lstrip().startswith("/")):
                 await record_swears(message, user, text)
             return await handler(message, data)
 
