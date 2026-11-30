@@ -35,6 +35,12 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(split_telegram_text("Вот пиздец", 8, keep_words=True), ["Вот", "пиздец"])
 
+    def test_chat_examples_include_hard_sign_and_common_insults(self):
+        self.assertEqual(
+            swear_words("блин это разъёб) пидор еблан Уебок, разъебал и уёбки"),
+            {"разъёб": 1, "пидор": 1, "еблан": 1, "уебок": 1, "разъебал": 1, "уёбки": 1},
+        )
+
     async def test_duplicates_and_restart_with_chat_and_user_isolation(self):
         counter = self.store.profanity
         await asyncio.gather(*(counter.record(-100, 1, 7, "Саша", "бля бля сука") for _ in range(3)))
@@ -130,7 +136,7 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
             })
 
         with patch("tg_summary_bot.bot.cached_bot_identity", new=AsyncMock(return_value=(123, "test_bot", "Тест"))):
-            await dp.feed_update(telegram, update(1, text="Пиздец пиздец"))
+            await dp.feed_update(telegram, update(1, text="Разъёб разъёб"))
             await dp.feed_update(telegram, update(2, caption="Бля", user_id=8, photo=[
                 {"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1},
             ]))
@@ -145,7 +151,7 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
             }))
         rendered, personal = (call.args[1].text for call in replies.await_args_list)
         self.assertIn("Участник 7 — 2", rendered)
-        self.assertIn("«пиздец» ×2", rendered)
+        self.assertIn("«разъёб» ×2", rendered)
         self.assertIn("Участник 8 — 1", rendered)
         self.assertIn("«бля» ×1", personal)
         self.assertNotIn("Участник 7", personal)
