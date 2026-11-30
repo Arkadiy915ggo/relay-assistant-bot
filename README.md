@@ -1014,6 +1014,14 @@ Behavior:
 - `/meme` uses the replied image or the latest indexed image, asks the vision model for a short safe Russian joke, renders classic top/bottom meme text with Pillow, sends the resulting image, and deletes temporary files.
 - `/image` and `/ocr` results are saved as normal stored messages when the SQLite write succeeds, so future `/summary` and `/question` calls can use them. `/meme` does not save generated images in SQLite.
 
+**Discuss a result.** Use a chat alias in each reply. For example, after `/alias add Лис`, reply to any part of the result with «Лис, что думаешь?». Then reply to the answer with «Лис, а теперь придумай подпись». A plain reply or a Telegram mention alone does not start or continue the discussion. You can also reply with `/ask` or `/question` instead of an alias. The same rules apply to recognized originals. Supported sources include photos, image files/OCR, videos, video files, video notes, YouTube, voice messages, audio files, and Wikipedia results.
+
+The usual alias router chooses the action. A request for an opinion or a caption uses the saved description or transcript; a request for a new Wikipedia search still runs that search. Each contextual answer follows its own reply chain in the same chat and topic, even after a restart or outside the question’s time window. Reply to an older result to discuss that version; replying to the original selects its newest recognition. Older results without a reliable message link may need to be recognized again.
+
+Reply to a new image or video (or a message with a YouTube link) with «Лис, что думаешь?». The bot recognizes that exact source when needed, sends the recognition, then answers the question. «Лис, распознай видео» or «Лис, опиши картинку» returns just the recognition. «Лис, сделай мем» runs the image meme generator if enabled.
+
+The same reply works on ordinary text, even if it is outside the question period or was never saved in chat history. Follow-up replies keep the text as it was when the discussion began.
+
 The image response format is:
 
 ```text
@@ -1180,6 +1188,12 @@ QUESTION_MODEL=gemma3:12b
 INTENT_ROUTER_MODEL=qwen2.5:1.5b
 COMPARE_MODELS=
 ```
+
+To allow swearing and crude jokes in assistant replies from Ollama, set
+`INFORMAL_REPLY_CHAT_IDS=-1001234567890,123456789` in `.env` and restart the bot.
+Use `/stats` in each chat to find its `chat_id` and check `informal_replies`.
+An empty list disables this style. `ALLOWED_CHAT_IDS` still controls access.
+The setting changes the answer prompt; it does not change model weights or guarantee that a model will follow it.
 
 The recommended `.env.ollama.example` documents the maintainer's stable local model choices:
 

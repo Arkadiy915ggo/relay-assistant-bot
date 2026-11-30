@@ -620,10 +620,11 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
         created = SimpleNamespace(chat=chat, message_id=10, forum_topic_created=SimpleNamespace(name="Art"))
         self.assertEqual(await save_message_topic(store, created), 10)
         store.save_forum_topic.assert_awaited_with(1, 10, "Art", overwrite=True)
-        reply = SimpleNamespace(chat=chat, message_thread_id=10, reply_to_message=created)
+        reply = SimpleNamespace(chat=chat, is_topic_message=True, message_thread_id=10, reply_to_message=created)
         self.assertEqual(await save_message_topic(store, reply), 10)
         store.save_forum_topic.assert_awaited_with(1, 10, "Art", overwrite=False)
-        edited = SimpleNamespace(chat=chat, message_thread_id=10, forum_topic_edited=SimpleNamespace(name="New Art"))
+        edited = SimpleNamespace(chat=chat, is_topic_message=True, message_thread_id=10,
+                                 forum_topic_edited=SimpleNamespace(name="New Art"))
         await save_message_topic(store, edited)
         store.save_forum_topic.assert_awaited_with(1, 10, "New Art", overwrite=True)
         self.assertEqual(await save_message_topic(store, SimpleNamespace(chat=chat)), 1)
