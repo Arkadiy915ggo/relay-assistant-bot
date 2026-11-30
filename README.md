@@ -1189,6 +1189,12 @@ INTENT_ROUTER_MODEL=qwen2.5:1.5b
 COMPARE_MODELS=
 ```
 
+To allow swearing and crude jokes in assistant replies from Ollama, set
+`INFORMAL_REPLY_CHAT_IDS=-1001234567890,123456789` in `.env` and restart the bot.
+Use `/stats` in each chat to find its `chat_id` and check `informal_replies`.
+An empty list disables this style. `ALLOWED_CHAT_IDS` still controls access.
+The setting changes the answer prompt; it does not change model weights or guarantee that a model will follow it.
+
 The recommended `.env.ollama.example` documents the maintainer's stable local model choices:
 
 - `llama3.1:8b` for the safest text summaries/questions baseline.

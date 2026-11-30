@@ -101,6 +101,11 @@ def is_allowed(settings: Settings, chat_id: int) -> bool:
     return not settings.allowed_chat_ids or chat_id in settings.allowed_chat_ids
 
 
+def informal_replies_enabled(settings: Settings, chat_id: int) -> bool:
+    return (settings.resolved_llm_provider == "ollama"
+            and chat_id in getattr(settings, "informal_reply_chat_ids", ()))
+
+
 def joke_awards_enabled(settings: Settings, chat_id: int) -> bool:
     return chat_id not in getattr(settings, "joke_awards_disabled_chat_ids", set())
 
@@ -1681,6 +1686,7 @@ async def create_dispatcher(
             f"max_transcription_format_chars: `{settings.max_transcription_format_chars}`\n"
             f"max_transcription_chars: `{settings.max_transcription_chars}`\n"
             f"leader: `{leader}`\n"
+            f"informal_replies: `{is_allowed(settings, message.chat.id) and informal_replies_enabled(settings, message.chat.id)}`\n"
             f"access_allowed: `{is_allowed(settings, message.chat.id)}`"
         )
 
@@ -2277,6 +2283,7 @@ async def create_dispatcher(
                         question,
                         bot_names=[item.alias for item in aliases],
                         discussion=discussion,
+                        informal_reply=informal_replies_enabled(settings, message.chat.id),
                     )
                 finally:
                     with trace_stage("question.unload"):

@@ -322,6 +322,20 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         await self.call("ask_command", blocked)
         self.assertEqual(self.llm.complete.await_count, calls)
 
+    async def test_informal_replies_only_in_configured_ollama_chats(self):
+        self.settings.allowed_chat_ids = {1, 2}
+        self.settings.informal_reply_chat_ids = {1, 3}
+        for chat, provider, expected in [(1, "ollama", True), (2, "ollama", False), (1, "openai", False)]:
+            with self.subTest(chat=chat, provider=provider):
+                self.settings.resolved_llm_provider = provider
+                for source in (None, Message("Исходный текст", chat=chat)):
+                    await self.call("ask_command", Message("/ask Пошути", chat=chat, reply=source))
+                    system = self.llm.complete.call_args.kwargs["system"]
+                    self.assertEqual("допустим свойский тон" in system, expected)
+        calls = self.llm.complete.await_count
+        await self.call("ask_command", Message("/ask Пошути", chat=3))
+        self.assertEqual(self.llm.complete.await_count, calls)
+
     async def test_youtube_reply_is_reused_and_explicit_video_only_recognizes(self):
         source = Message("https://youtu.be/example")
         path = self.path.parent / "youtube.mp4"
