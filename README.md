@@ -1018,6 +1018,8 @@ Behavior:
 
 The usual alias router chooses the action. A request for an opinion or a caption uses the saved description or transcript; a request for a new Wikipedia search still runs that search. Each contextual answer follows its own reply chain in the same chat and topic, even after a restart or outside the question’s time window. Reply to an older result to discuss that version; replying to the original selects its newest recognition. Older results without a reliable message link may need to be recognized again.
 
+Reply to a new image or video (or a message with a YouTube link) with «Лис, что думаешь?». The bot recognizes that exact source when needed, sends the recognition, then answers the question. «Лис, распознай видео» or «Лис, опиши картинку» returns just the recognition. «Лис, сделай мем» runs the image meme generator if enabled.
+
 The image response format is:
 
 ```text

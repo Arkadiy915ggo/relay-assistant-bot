@@ -70,6 +70,7 @@ from tg_summary_bot.work_tasks import MAX_INPUT_CHARS, InsufficientTaskContext, 
 from tg_summary_bot.youtube import (
     YouTubeDownloadError,
     download_youtube_video,
+    youtube_url,
     youtube_url_from_message,
 )
 
@@ -1225,7 +1226,7 @@ async def create_dispatcher(
         action: Awaitable[OperationOutcome | None],
         *,
         started: float,
-    ) -> None:
+    ) -> OperationOutcome:
         try:
             result = await action
         except Exception as exc:
@@ -1267,6 +1268,7 @@ async def create_dispatcher(
             provider=settings.resolved_llm_provider,
             model=resolved_intent_router_model(settings),
         )
+        return outcome
 
     @trace_operation(name="telegram.command")
     async def execute_slash_operation(
@@ -2349,7 +2351,15 @@ async def create_dispatcher(
         if request is None:
             return False
         discussion = None
-        if message.reply_to_message:
+        reply = message.reply_to_message
+        image_reply = False
+        video_reply = False
+        replied_youtube = None
+        if reply and same_discussion_scope(message, reply):
+            image_reply = image_payload(reply) is not None
+            video_reply = video_payload(reply) is not None
+            if not image_reply and not video_reply:
+                replied_youtube = youtube_url(message_text(reply))
             try:
                 discussion = await replied_discussion(message, bot_id)
             except Exception:
@@ -2357,7 +2367,7 @@ async def create_dispatcher(
                 await reply_logged(message, "Не удалось прочитать контекст сообщения. Попробуйте позже.")
                 return True
             entities = message.entities if message.text else message.caption_entities
-            if discussion and entities:
+            if (discussion or image_reply or video_reply or replied_youtube) and entities:
                 # Mentions alone can address the general router, but a discussion
                 # requires a configured alias outside the bot's Telegram mention.
                 request = extract_addressed_request(message, bot_id=bot_id, bot_username=bot_username,
@@ -2405,7 +2415,8 @@ async def create_dispatcher(
                 model=resolved_intent_router_model(settings),
             )
             return True
-        if discussion is None and should_generate_surprise_meme(
+        needs_recognition = discussion is None and (image_reply or video_reply or replied_youtube)
+        if discussion is None and not needs_recognition and should_generate_surprise_meme(
             route=route,
             request=request,
             has_image=has_current_or_replied_image(message),
@@ -2420,6 +2431,23 @@ async def create_dispatcher(
             )
             return True
         if not route.valid or route.action in {"none", "question"}:
+            if needs_recognition and reply:
+                if image_reply:
+                    operation = "image"
+                    recognize = run_image(message, bot, routed=True)
+                else:
+                    operation = "video"
+                    recognize = run_video(message, bot, routed=True, youtube=replied_youtube)
+                recognition = await execute_routed_operation(message, route, operation, recognize, started=started)
+                if recognition.status not in {"succeeded", "partial"}:
+                    return True  # The recognition handler already explained the failure.
+                try:
+                    discussion = await replied_discussion(message, bot_id)
+                except Exception:
+                    logging.exception("Discussion lookup failed after recognition chat_id=%s", message.chat.id)
+                if discussion is None:
+                    await reply_logged(message, "Распознавание готово, но его контекст недоступен для ответа.")
+                    return True
             await execute_routed_operation(
                 message,
                 route,
@@ -2774,6 +2802,9 @@ async def create_dispatcher(
     async def run_meme(message: Message, bot: Bot) -> None:
         if not is_allowed(settings, message.chat.id):
             return
+        if message.reply_to_message and not same_discussion_scope(message, message.reply_to_message):
+            await reply_logged(message, "Запросите мем в теме исходного изображения.")
+            return
         if not settings.meme_enabled:
             await answer_logged(message, "Meme generation is disabled: `MEME_ENABLED=false`.")
             return
@@ -3107,6 +3138,7 @@ async def create_dispatcher(
         url: str,
         *,
         routed: bool = False,
+        source_id: int | None = None,
     ) -> OperationOutcome:
         if not settings.video_recognition_model:
             response = await answer_logged(
@@ -3232,7 +3264,8 @@ async def create_dispatcher(
             f"{generated_context_note(persisted)}\n\n{result}"
         )
         _, linked = await deliver_discussion_text(
-            store, message, text, DiscussionPost("YouTube", f"{downloaded.title}\n{result}", source_id=message.message_id),
+            store, message, text,
+            DiscussionPost("YouTube", f"{downloaded.title}\n{result}", source_id=source_id or message.message_id),
             existing=(wait_message,),
         )
         return recognition_outcome(
@@ -3262,7 +3295,9 @@ async def create_dispatcher(
                 video = await store.get_latest_video(message.chat.id, topic_id=discussion_topic(message))
         if not video:
             if youtube:
-                return await run_youtube_video(message, bot, youtube, routed=routed)
+                reply = message.reply_to_message
+                source_id = reply.message_id if reply and youtube_url(message_text(reply)) == youtube else None
+                return await run_youtube_video(message, bot, youtube, routed=routed, source_id=source_id)
             response = await answer_logged(
                 message,
                 "No video found. Reply to a video with `/video`, or send `/video` after a video.",

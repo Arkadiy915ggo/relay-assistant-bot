@@ -272,6 +272,77 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("рыси", prompt)
         self.assertNotIn("кошки", prompt)
 
+    async def test_question_recognizes_exact_photo_or_video_once_then_answers(self):
+        file = SimpleNamespace(file_id="media", width=4, height=4, file_size=20, duration=3,
+                               file_name="clip.mp4", mime_type="video/mp4")
+        for field, payload, model, expected in (
+            ("photo", [file], self.image, "Красный зонт"),
+            ("video", file, self.video, "Кот прыгает"),
+        ):
+            with self.subTest(field=field):
+                source = Message()
+                setattr(source, field, payload)
+                self.assertFalse(await self.call("save_regular_message", Message("Что думаешь?", reply=source)))
+                model.recognize.assert_not_awaited()
+                answers, prompt = await self.follow(source)
+                self.assertEqual(len(answers), 2)
+                self.assertIn(f"#{source.message_id}", answers[0].text)
+                self.assertIn(expected, prompt)
+                _, prompt = await self.follow(answers[-1], "Придумай подпись")
+                self.assertIn(expected, prompt)
+                self.assertIn("Что думаешь", prompt)
+                await self.follow(source)
+                model.recognize.assert_awaited_once()
+
+    async def test_youtube_reply_is_reused_and_explicit_video_only_recognizes(self):
+        source = Message("https://youtu.be/example")
+        path = self.path.parent / "youtube.mp4"
+        path.touch()
+        with patch.object(bot, "download_youtube_video", new=AsyncMock(
+            return_value=SimpleNamespace(path=path, title="YouTube источник", duration=3),
+        )) as download:
+            self.router.route.return_value = IntentRoute("video")
+            [recognized] = await self.call("save_regular_message", Message("Лис, распознай видео", reply=source))
+            self.assertIn("YouTube источник", recognized.text)
+            self.llm.complete.assert_not_awaited()
+            self.router.route.return_value = IntentRoute("question")
+            [answer], prompt = await self.follow(source)
+            self.assertIn("YouTube источник", prompt)
+            self.assertIn("Ответ модели", answer.text)
+            download.assert_awaited_once()
+
+    async def test_failed_recognition_does_not_answer_from_unrelated_context(self):
+        source = Message()
+        source.video = SimpleNamespace(file_id="video", duration=600, file_size=10,
+                                       file_name="clip.mp4", mime_type="video/mp4")
+        [notice] = await self.call("save_regular_message", Message("Лис, что думаешь?", reply=source))
+        self.assertIn("too long", notice.text)
+        self.video.recognize.assert_not_awaited()
+        self.llm.complete.assert_not_awaited()
+
+    async def test_explicit_meme_invokes_image_meme_handler(self):
+        self.settings.meme_enabled = True
+        self.settings.meme_model = "meme"
+        self.settings.meme_max_image_size_mb = 10
+        self.settings.meme_output_dir = self.path.parent
+        meme = SimpleNamespace(generate_caption=AsyncMock(return_value=SimpleNamespace(alt_text="Подпись")),
+                               unload=AsyncMock(), render_meme=lambda image, caption, output: output.touch())
+        self.dp = await bot.create_dispatcher(
+            self.settings, self.store, None, ChatAssistant(self.llm, 8000), None, self.image, meme,
+            self.video, self.wiki, self.whisper, self.formatter, asyncio.Lock(), self.router,
+        )
+        self.router.route.return_value = IntentRoute("meme")
+        source = Message()
+        source.photo = [SimpleNamespace(file_id="photo", width=4, height=4, file_size=20)]
+        request = Message("Лис, сделай мем", reply=source)
+        request.reply_photo = AsyncMock(return_value=Message(sender=999))
+        with patch.object(Message, "delete", new=AsyncMock(), create=True):
+            await self.call("save_regular_message", request)
+        request.reply_photo.assert_awaited_once()
+        meme.generate_caption.assert_awaited_once()
+        self.image.recognize.assert_not_awaited()
+        self.llm.complete.assert_not_awaited()
+
     async def test_formatted_transcript_links_new_parts_without_retranscription(self):
         self.formatter = SimpleNamespace(format=AsyncMock(return_value="Исправленный текст " + "в" * 4100),
                                          unload=AsyncMock(), model_name="fake")
