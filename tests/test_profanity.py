@@ -11,10 +11,12 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import EditMessageText, PinChatMessage
 from aiogram.types import Update
 
-from tg_summary_bot.bot import create_dispatcher
+from tg_summary_bot.bot import create_dispatcher, split_telegram_text
 from tg_summary_bot.config import load_settings
 from tg_summary_bot.profanity import ProfanityBoardWorker, swear_words
 from tg_summary_bot.storage import MessageStore
+from test_voice_handlers import FakeMessage
+from test_joke_handlers import handler
 
 
 class ProfanityTests(unittest.IsolatedAsyncioTestCase):
@@ -31,6 +33,7 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
                         "Хулиган страхует рублями; застрахуй машину, командир корабля."),
             {"блять": 2, "пиздец": 1, "нахуй": 1, "ебаный": 1, "долбоёб": 1},
         )
+        self.assertEqual(split_telegram_text("Вот пиздец", 8, keep_words=True), ["Вот", "пиздец"])
 
     async def test_duplicates_and_restart_with_chat_and_user_isolation(self):
         counter = self.store.profanity
@@ -148,3 +151,33 @@ class ProfanityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Участник 7", personal)
         self.assertEqual((await self.store.profanity.scoreboard(-200)).total, 0)
         self.assertEqual((await self.store.profanity.scoreboard(-300)).total, 0)
+
+    async def test_delivered_assistant_parts_count_under_bot_id_even_when_later_send_fails(self):
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:fake", "PROFANITY_CHAT_IDS": "1"}, clear=True), \
+                patch("tg_summary_bot.config.load_dotenv"):
+            settings = load_settings()
+        await self.store.add_chat_bot_alias(chat_id=1, alias="Алёшка", normalized_alias="алешка",
+                                            created_by_user_id=7, created_at=FakeMessage().date)
+        assistant = SimpleNamespace(ask=AsyncMock(), unload=AsyncMock())
+        dp = await create_dispatcher(
+            settings, self.store, None, assistant, None, None, None, None, None, None, None,
+            asyncio.Lock(), None,
+        )
+        command = handler(dp, "ask_command")
+        # A first response uses one edit for the status, then a second message.
+        assistant.ask.return_value = "Бля " + "а" * 4100 + " пиздец"
+        request = FakeMessage("/ask тест")
+        await command(request)
+        await command(FakeMessage("/ask тест"))  # Replay identical Telegram message IDs.
+        board = await self.store.profanity.scoreboard(1, detailed=True)
+        [rank] = board.ranks
+        self.assertEqual((rank.user_id, rank.name, rank.total), (999, "Алёшка", 2))
+        self.assertEqual(dict(rank.words), {"бля": 1, "пиздец": 1})
+
+        request = FakeMessage("/ask ещё")
+        status = FakeMessage("Thinking...", sender_id=999, message_id=300)
+        request.answer = AsyncMock(side_effect=[status, RuntimeError("send failed")])
+        with self.assertRaisesRegex(RuntimeError, "send failed"), self.assertLogs(level="ERROR"):
+            await command(request)
+        board = await self.store.profanity.scoreboard(1, detailed=True)
+        self.assertEqual(dict(board.ranks[0].words), {"бля": 2, "пиздец": 1})

@@ -18,7 +18,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import FSInputFile, Message, ReplyParameters
+from aiogram.types import FSInputFile, Message, ReplyParameters, User
 
 from tg_summary_bot.chat_search import SELF_SEARCH_RE, is_chat_search_request, source_link
 from tg_summary_bot.semantic_search import semantic_search
@@ -228,7 +228,7 @@ def participant_refs_for_context(message: Message) -> tuple[list[str], list[str]
     return keys, names
 
 
-def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
+def split_telegram_text(text: str, limit: int = 3900, *, keep_words: bool = False) -> list[str]:
     if len(text) <= limit:
         return [text]
     chunks: list[str] = []
@@ -240,6 +240,15 @@ def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
                 chunks.append(current.rstrip())
                 current = ""
                 remaining = limit
+            if keep_words and len(line) > remaining and not line[remaining].isspace():
+                boundary = max((i for i, char in enumerate(line[:remaining]) if char.isspace()), default=-1)
+                if boundary > 0 or current:
+                    if boundary > 0:
+                        current += line[:boundary]
+                        line = line[boundary:].lstrip()
+                    chunks.append(current.rstrip())
+                    current = ""
+                    continue
             current += line[:remaining]
             line = line[remaining:]
         if len(current) >= limit:
@@ -1035,6 +1044,12 @@ async def create_dispatcher(
     dp = ChatOrderedDispatcher()
     swear_chats = profanity_chats(settings)
 
+    async def record_swears(message: Message, user: User, text: str, *, name: str | None = None) -> None:
+        try:
+            await store.profanity.record(message.chat.id, message.message_id, user.id, name or user.full_name, text)
+        except Exception:
+            logging.warning("Profanity count failed chat_id=%s", message.chat.id, exc_info=True)
+
     if swear_chats:
         @dp.message.outer_middleware()
         async def count_swears(handler, message: Message, data):
@@ -1042,10 +1057,7 @@ async def create_dispatcher(
             text = message.text or message.caption or ""
             if (message.chat.id in swear_chats and user and not user.is_bot and message.sender_chat is None
                     and text and not text.startswith("/") and not has_bot_command_entity(message)):
-                try:
-                    await store.profanity.record(message.chat.id, message.message_id, user.id, user.full_name, text)
-                except Exception:
-                    logging.warning("Profanity count failed chat_id=%s", message.chat.id, exc_info=True)
+                await record_swears(message, user, text)
             return await handler(message, data)
 
     profile_refresh_tasks: set[asyncio.Task[None]] = set()
@@ -1634,7 +1646,7 @@ async def create_dispatcher(
         )
 
     @dp.message(Command("swears"))
-    async def swears_command(message: Message) -> None:
+    async def swears_command(message: Message, bot: Bot) -> None:
         if not is_allowed(settings, message.chat.id):
             return
         if message.chat.id not in swear_chats:
@@ -1642,7 +1654,7 @@ async def create_dispatcher(
             return
         reply = message.reply_to_message
         user = reply.from_user if reply and reply.sender_chat is None else None
-        if reply and (user is None or user.is_bot):
+        if reply and (user is None or (user.is_bot and user.id != bot.id)):
             await message.reply("Для личной сводки ответь командой на сообщение участника.")
             return
         try:
@@ -2241,11 +2253,17 @@ async def create_dispatcher(
             time.perf_counter() - started,
         )
         text = f"**Answer for {format_period(period_raw)}**\n{answer}"
-        parts = split_telegram_text(text)
+        count_swears_in_answer = message.chat.id in swear_chats
+        parts = split_telegram_text(text, keep_words=count_swears_in_answer)
         with trace_stage("question.text_delivery"):
             await edit_text_logged(wait_message, parts[0], source_message=message)
+            if count_swears_in_answer and wait_message.from_user:
+                await record_swears(wait_message, wait_message.from_user, parts[0],
+                                    name=aliases[0].alias if aliases else None)
             for part in parts[1:]:
-                await (reply_logged if reply_to_source else answer_logged)(message, part)
+                response = await (reply_logged if reply_to_source else answer_logged)(message, part)
+                if count_swears_in_answer and response.from_user:
+                    await record_swears(response, response.from_user, part, name=aliases[0].alias if aliases else None)
         with trace_stage("question.persist"):
             persisted = await try_save_final_assistant_answer(settings, store, wait_message, text)
         failures = [] if persisted else ["context_persistence_failed"]
