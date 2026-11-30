@@ -1014,9 +1014,9 @@ Behavior:
 - `/meme` uses the replied image or the latest indexed image, asks the vision model for a short safe Russian joke, renders classic top/bottom meme text with Pillow, sends the resulting image, and deletes temporary files.
 - `/image` and `/ocr` results are saved as normal stored messages when the SQLite write succeeds, so future `/summary` and `/question` calls can use them. `/meme` does not save generated images in SQLite.
 
-**Discuss a result.** Reply to any part of the bot’s recognition result with «Что думаешь?». Then reply to its answer with «А теперь придумай подпись». This works for photos, image files/OCR, videos, video files, video notes, YouTube, voice messages, audio files, and Wikipedia results. No mention is needed. To ask about a recognized original, reply to it with `/ask`, `/question`, or the bot’s name.
+**Discuss a result.** Use a chat alias in each reply. For example, after `/alias add Лис`, reply to any part of the result with «Лис, что думаешь?». Then reply to the answer with «Лис, а теперь придумай подпись». A plain reply or a Telegram mention alone does not start or continue the discussion. You can also reply with `/ask` or `/question` instead of an alias. The same rules apply to recognized originals. Supported sources include photos, image files/OCR, videos, video files, video notes, YouTube, voice messages, audio files, and Wikipedia results.
 
-Each reply follows its own chain in the same chat and topic, even after a restart or outside the question’s time window. Reply to an older result to discuss that version; replying to the original selects its newest recognition. The bot uses the saved description or transcript without downloading or analyzing the media again. Older results without a reliable message link may need to be recognized again.
+The usual alias router chooses the action. A request for an opinion or a caption uses the saved description or transcript; a request for a new Wikipedia search still runs that search. Each contextual answer follows its own reply chain in the same chat and topic, even after a restart or outside the question’s time window. Reply to an older result to discuss that version; replying to the original selects its newest recognition. Older results without a reliable message link may need to be recognized again.
 
 The image response format is:
 

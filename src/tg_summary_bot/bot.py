@@ -494,6 +494,7 @@ def extract_addressed_request(
     bot_id: int | None,
     bot_username: str | None,
     normalized_aliases: list[str],
+    require_alias: bool = False,
 ) -> str | None:
     text = message.text or message.caption or ""
     if not text:
@@ -516,6 +517,8 @@ def extract_addressed_request(
                 request = request.replace(entity.extract_from(text), "", 1)
 
     without_aliases = remove_aliases_from_text(request, normalized_aliases)
+    if require_alias and without_aliases is None:
+        return None
     if without_aliases is not None:
         addressed = True
         request = without_aliases
@@ -1436,8 +1439,8 @@ async def create_dispatcher(
             "`/question 24h <text>` - chat with the assistant using recent context\n"
             "`/ask [period] <question>` — то же, что /question\n"
             "`/ask voice [period] <question>` — текстовый ответ и его озвучка\n"
-            "Ответьте на результат распознавания или Википедии: «Что думаешь?». "
-            "Продолжайте ответом на реплику бота, без команды или @.\n"
+            "Чтобы обсудить результат, отвечайте с алиасом из `/alias list`, "
+            "например: «Лис, что думаешь?». Для продолжения снова назовите бота или используйте `/ask`.\n"
             "`/voice <текст>` — озвучить текст; `/voice_type [id|reset]` — голос чата\n"
             "`/alias add <name[, name]>` - add chat names for the bot\n"
             "`/alias list` - show configured bot names\n"
@@ -2340,31 +2343,27 @@ async def create_dispatcher(
             return False
         bot_id, bot_username = await get_bot_identity(bot)
         aliases = await store.get_chat_bot_aliases(message.chat.id)
-        request = extract_addressed_request(
-            message,
-            bot_id=bot_id,
-            bot_username=bot_username,
-            normalized_aliases=[item.normalized_alias for item in aliases],
-        )
-        reply = message.reply_to_message
-        if message.text and reply and (request or (reply.from_user and reply.from_user.id == bot_id)):
+        names = [item.normalized_alias for item in aliases]
+        request = extract_addressed_request(message, bot_id=bot_id, bot_username=bot_username,
+                                            normalized_aliases=names)
+        if request is None:
+            return False
+        discussion = None
+        if message.reply_to_message:
             try:
                 discussion = await replied_discussion(message, bot_id)
             except Exception:
                 logging.exception("Discussion lookup failed chat_id=%s", message.chat.id)
                 await reply_logged(message, "Не удалось прочитать контекст сообщения. Попробуйте позже.")
                 return True
-            if discussion and request != "":
-                await execute_routed_operation(
-                    message, IntentRoute("question"), "question",
-                    answer_chat_question(message, period_raw=settings.default_summary_period,
-                                         question=request or message.text, discussion=discussion,
-                                         reply_to_source=True),
-                    started=time.perf_counter(),
-                )
-                return True
-        if request is None:
-            return False
+            entities = message.entities if message.text else message.caption_entities
+            if discussion and entities:
+                # Mentions alone can address the general router, but a discussion
+                # requires a configured alias outside the bot's Telegram mention.
+                request = extract_addressed_request(message, bot_id=bot_id, bot_username=bot_username,
+                                                    normalized_aliases=names, require_alias=True)
+                if request is None:
+                    return False
         if not request:
             await reply_logged(message, "Да? Напишите, что нужно сделать.")
             log_operation_outcome(
@@ -2406,7 +2405,7 @@ async def create_dispatcher(
                 model=resolved_intent_router_model(settings),
             )
             return True
-        if should_generate_surprise_meme(
+        if discussion is None and should_generate_surprise_meme(
             route=route,
             request=request,
             has_image=has_current_or_replied_image(message),
@@ -2420,15 +2419,16 @@ async def create_dispatcher(
                 started=started,
             )
             return True
-        if not route.valid or route.action == "none":
+        if not route.valid or route.action in {"none", "question"}:
             await execute_routed_operation(
                 message,
                 route,
                 "question",
                 answer_chat_question(
                     message,
-                    period_raw=settings.default_summary_period,
+                    period_raw=(route.period if route.valid else None) or settings.default_summary_period,
                     question=request,
+                    discussion=discussion,
                     reply_to_source=True,
                     exclude_message_id=message.message_id,
                 ),
@@ -2438,21 +2438,6 @@ async def create_dispatcher(
         if route.action == "search":
             await execute_routed_operation(
                 message, route, "search", run_search(message, request, period=route.period), started=started,
-            )
-            return True
-        if route.action == "question":
-            await execute_routed_operation(
-                message,
-                route,
-                "question",
-                answer_chat_question(
-                    message,
-                    period_raw=route.period or settings.default_summary_period,
-                    question=request,
-                    reply_to_source=True,
-                    exclude_message_id=message.message_id,
-                ),
-                started=started,
             )
             return True
         if route.action == "summary":

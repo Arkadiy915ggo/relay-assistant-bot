@@ -62,12 +62,14 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         self.whisper = SimpleNamespace(transcribe=AsyncMock(return_value="Купи молоко"))
         self.wiki = SimpleNamespace(search=AsyncMock(return_value=[WikiSearchResult("Статья", "Выдержка", "url")]))
         self.llm = SimpleNamespace(complete=AsyncMock(return_value="Ответ модели"), unload=AsyncMock())
-        self.router = SimpleNamespace(route=AsyncMock(return_value=IntentRoute("image")), unload=AsyncMock())
+        self.router = SimpleNamespace(route=AsyncMock(return_value=IntentRoute("question")), unload=AsyncMock())
         self.formatter = None
         for name in ("download_image", "download_video", "download_audio_message"):
             self.enterContext(patch.object(bot, name, new=AsyncMock(return_value=Path(temp.name) / "fake")))
         self.enterContext(patch.object(bot, "extract_video_audio", new=AsyncMock(return_value=None)))
         await self.restart()
+        await self.store.add_chat_bot_alias(chat_id=1, alias="Лис", normalized_alias="лис",
+                                            created_by_user_id=7, created_at=Message().date)
 
     async def restart(self):
         self.store = MessageStore(self.path)
@@ -86,7 +88,7 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         return msg.answers
 
     async def follow(self, target, question="Что думаешь?", **scope):
-        msg = Message(question, reply=target, **scope)
+        msg = Message(f"Лис, {question}", reply=target, **scope)
         before = self.llm.complete.await_count
         answers = await self.call("save_regular_message", msg)
         self.assertEqual(self.llm.complete.await_count, before + 1)
@@ -167,28 +169,25 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         for name, text in [("ask_command", "/ask 1h Что там?"), ("question_command", "/question Что там?")]:
             await self.call(name, Message(text, reply=source))
             self.assertIn("Новый результат", self.llm.complete.call_args.kwargs["user"])
-        await self.store.add_chat_bot_alias(chat_id=1, alias="Лис", normalized_alias="лис",
-                                            created_by_user_id=7, created_at=request.date)
-        _, prompt = await self.follow(source, "Лис, что там?")
+        _, prompt = await self.follow(source, "что там?")
         self.assertIn("Новый результат", prompt)
-        self.router.route.assert_not_called()
+        self.router.route.assert_awaited_with("что там")
         self.assertEqual(self.image.recognize.await_count, 2)
 
         self.llm.complete.reset_mock()
         await asyncio.gather(
-            self.call("save_regular_message", Message("Продолжи A", reply=answers_a[0])),
-            self.call("save_regular_message", Message("Продолжи Б", reply=answers_b[0])),
+            self.call("save_regular_message", Message("Лис, продолжи A", reply=answers_a[0])),
+            self.call("save_regular_message", Message("Лис, продолжи Б", reply=answers_b[0])),
         )
         prompts = [call.kwargs["user"] for call in self.llm.complete.await_args_list]
         self.assertEqual(len(prompts), 2)
         for prompt in prompts:
-            self.assertEqual("Продолжи A" in prompt, "Зелёная подпись" in prompt)
-            self.assertEqual("Продолжи Б" in prompt, "Соседняя реплика" in prompt)
+            self.assertEqual("продолжи A" in prompt, "Зелёная подпись" in prompt)
+            self.assertEqual("продолжи Б" in prompt, "Соседняя реплика" in prompt)
 
     async def test_named_recognition_and_latest_are_topic_scoped(self):
         photo = SimpleNamespace(file_id="photo", width=2, height=2, file_size=1)
-        await self.store.add_chat_bot_alias(chat_id=1, alias="Лис", normalized_alias="лис",
-                                            created_by_user_id=7, created_at=Message().date)
+        self.router.route.side_effect = [IntentRoute("image"), IntentRoute("question")]
         source = Message()
         source.photo = [photo]
         await self.call("save_regular_image", source)
@@ -225,7 +224,7 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         _, prompt = await self.follow(answers[0], "Продолжи")
         self.assertIn("старое изображение", prompt)
-        self.assertIn("Что думаешь?", prompt)
+        self.assertIn("Что думаешь", prompt)
 
     async def test_scope_ordinary_replies_and_empty_wiki(self):
         source = Message("/wiki тест")
@@ -244,6 +243,34 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
         unknown.photo = [SimpleNamespace(file_id="other", width=1, height=1, file_size=1)]
         await self.call("ask_command", Message("/ask Что там?", reply=unknown))
         self.llm.complete.assert_not_called()
+
+    async def test_discussion_requires_alias_and_routes_other_actions(self):
+        [result] = await self.call("wiki_command", Message("/wiki кошки"))
+        [answer], _ = await self.follow(result)
+        self.llm.complete.reset_mock()
+        self.router.route.reset_mock()
+        mention = SimpleNamespace(type="mention", extract_from=lambda text: "@test_bot")
+        for parent in (result, answer):
+            for text in ("ага", "Что думаешь?", "Лиса, ответь", "@test_bot продолжи"):
+                msg = Message(text, reply=parent)
+                if text.startswith("@"):
+                    msg.entities = [mention]
+                self.assertFalse(await self.call("save_regular_message", msg))
+        self.router.route.assert_not_awaited()
+        self.llm.complete.assert_not_awaited()
+
+        self.router.route.return_value = IntentRoute("wiki", query="рыси")
+        msg = Message("@test_bot Лис, найди в Википедии про рысей", reply=answer)
+        msg.entities = [mention]
+        [new_result] = await self.call("save_regular_message", msg)
+        self.router.route.assert_awaited_once_with("найди в Википедии про рысей")
+        self.wiki.search.assert_awaited_with("рыси")
+        self.llm.complete.assert_not_awaited()
+
+        self.router.route.return_value = IntentRoute("none", valid=False, reason="timeout")
+        _, prompt = await self.follow(new_result)
+        self.assertIn("рыси", prompt)
+        self.assertNotIn("кошки", prompt)
 
     async def test_formatted_transcript_links_new_parts_without_retranscription(self):
         self.formatter = SimpleNamespace(format=AsyncMock(return_value="Исправленный текст " + "в" * 4100),
