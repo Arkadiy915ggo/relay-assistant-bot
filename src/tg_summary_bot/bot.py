@@ -18,7 +18,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import FSInputFile, Message, ReplyParameters
+from aiogram.types import FSInputFile, Message, ReplyParameters, User
 
 from tg_summary_bot.chat_search import SELF_SEARCH_RE, is_chat_search_request, source_link
 from tg_summary_bot.semantic_search import semantic_search
@@ -55,6 +55,7 @@ from tg_summary_bot.observability import (
     update_span_metadata,
 )
 from tg_summary_bot.periods import format_period, parse_period
+from tg_summary_bot.profanity import ProfanityBoardWorker
 from tg_summary_bot.storage import CasinoSpin, CasinoSpinResult, MessageStore, PointBalance, StoredImage, StoredVideo
 from tg_summary_bot.summarizer import Summarizer
 from tg_summary_bot.telegram_delivery import TelegramDeliveryMiddleware
@@ -99,6 +100,10 @@ def telegram_html(text: str) -> str:
 
 def is_allowed(settings: Settings, chat_id: int) -> bool:
     return not settings.allowed_chat_ids or chat_id in settings.allowed_chat_ids
+
+
+def profanity_chats(settings: Settings) -> set[int]:
+    return {chat_id for chat_id in getattr(settings, "profanity_chat_ids", ()) if is_allowed(settings, chat_id)}
 
 
 def informal_replies_enabled(settings: Settings, chat_id: int) -> bool:
@@ -230,7 +235,7 @@ def participant_refs_for_context(message: Message) -> tuple[list[str], list[str]
     return keys, names
 
 
-def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
+def split_telegram_text(text: str, limit: int = 3900, *, keep_words: bool = False) -> list[str]:
     if len(text) <= limit:
         return [text]
     chunks: list[str] = []
@@ -242,6 +247,15 @@ def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
                 chunks.append(current.rstrip())
                 current = ""
                 remaining = limit
+            if keep_words and len(line) > remaining and not line[remaining].isspace():
+                boundary = max((i for i, char in enumerate(line[:remaining]) if char.isspace()), default=-1)
+                if boundary > 0 or current:
+                    if boundary > 0:
+                        current += line[:boundary]
+                        line = line[boundary:].lstrip()
+                    chunks.append(current.rstrip())
+                    current = ""
+                    continue
             current += line[:remaining]
             line = line[remaining:]
         if len(current) >= limit:
@@ -249,6 +263,7 @@ def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
             current = ""
     if current:
         chunks.append(current.rstrip())
+    chunks = [chunk for chunk in chunks if chunk]
     return chunks or [text[:limit]]
 
 
@@ -851,10 +866,11 @@ async def deliver_discussion_text(
     store: MessageStore, message: Message, text: str, post: DiscussionPost | None,
     *, existing: tuple[Message, ...] = (), reply_first: bool = False,
     reply_all: bool = False, formatted: bool = False,
+    keep_words: bool = False, on_delivered: Callable[[Message, str], Awaitable[None]] | None = None,
 ) -> tuple[list[Message], bool]:
     responses: list[Message] = []
     linked = True
-    for index, part in enumerate(split_telegram_text(text)):
+    for index, part in enumerate(split_telegram_text(text, keep_words=keep_words)):
         if index < len(existing):
             response = existing[index]
             await edit_text_logged(response, part, source_message=message)
@@ -863,6 +879,8 @@ async def deliver_discussion_text(
         else:
             response = await answer_logged(message, part)
         responses.append(response)
+        if on_delivered is not None:
+            await on_delivered(response, part)
         if post is not None:
             ok = await link_discussion_part(store, message, post, responses[0].message_id,
                                             response.message_id, formatted=formatted)
@@ -1105,6 +1123,24 @@ async def create_dispatcher(
     work_task_creator: WorkTaskCreator | None = None,
 ) -> Dispatcher:
     dp = ChatOrderedDispatcher()
+    swear_chats = profanity_chats(settings)
+
+    async def record_swears(message: Message, user: User, text: str, *, name: str | None = None) -> None:
+        try:
+            await store.profanity.record(message.chat.id, message.message_id, user.id, name or user.full_name, text)
+        except Exception:
+            logging.warning("Profanity count failed chat_id=%s", message.chat.id, exc_info=True)
+
+    if swear_chats:
+        @dp.message.outer_middleware()
+        async def count_swears(handler, message: Message, data):
+            user = message.from_user
+            text = message.text or message.caption or ""
+            if (message.chat.id in swear_chats and user and not user.is_bot and message.sender_chat is None
+                    and text and not text.lstrip().startswith("/")):
+                await record_swears(message, user, text)
+            return await handler(message, data)
+
     profile_refresh_tasks: set[asyncio.Task[None]] = set()
     profile_refresh_by_chat: dict[int, asyncio.Task[None]] = {}
     profile_refresh_attempted_at: dict[int, float] = {}
@@ -1430,6 +1466,7 @@ async def create_dispatcher(
             "`/create task <описание>` — создать, отправить и закрепить задачу\n"
             if work_tasks_allowed(message.chat.id) else ""
         )
+        swears_help = "`/swears` — дружеская сводка крепких слов\n" if message.chat.id in swear_chats else ""
         await answer_logged(
             message,
             "I store new text messages from this chat and produce short summaries.\n\n"
@@ -1440,6 +1477,7 @@ async def create_dispatcher(
             "`/summary today` - today in UTC\n"
             "`/search [period] <слова>` — найти сообщение в этом чате\n"
             f"{work_task_help}"
+            f"{swears_help}"
             "`/balance` - your joke points in this chat\n"
             "`/top` - top joke points in this chat\n"
             "`/casino [stake|all]` - spin for chat points; default stake: 10\n"
@@ -1687,9 +1725,32 @@ async def create_dispatcher(
             f"max_transcription_format_chars: `{settings.max_transcription_format_chars}`\n"
             f"max_transcription_chars: `{settings.max_transcription_chars}`\n"
             f"leader: `{leader}`\n"
+            f"profanity_counter: `{message.chat.id in swear_chats}`\n"
             f"informal_replies: `{is_allowed(settings, message.chat.id) and informal_replies_enabled(settings, message.chat.id)}`\n"
             f"access_allowed: `{is_allowed(settings, message.chat.id)}`"
         )
+
+    @dp.message(Command("swears"))
+    async def swears_command(message: Message, bot: Bot) -> None:
+        if not is_allowed(settings, message.chat.id):
+            return
+        if message.chat.id not in swear_chats:
+            await message.reply("В этом чате счётчик крепких слов выключен.")
+            return
+        reply = message.reply_to_message
+        user = reply.from_user if reply and reply.sender_chat is None else None
+        if reply and (user is None or (user.is_bot and user.id != bot.id)):
+            await message.reply("Для личной сводки ответь командой на сообщение участника.")
+            return
+        try:
+            board = await store.profanity.scoreboard(
+                message.chat.id, detailed=True, user_id=user.id if user else None,
+            )
+        except Exception:
+            logging.warning("Profanity summary unavailable chat_id=%s", message.chat.id, exc_info=True)
+            await message.reply("Сводка пока недоступна. Попробуй чуть позже.")
+            return
+        await message.reply(board.render(detailed=True, personal=user is not None))
 
     @dp.message(Command("balance"))
     async def balance_command(message: Message) -> None:
@@ -2314,9 +2375,19 @@ async def create_dispatcher(
         )
         text = answer if discussion else f"**Answer for {format_period(period_raw)}**\n{answer}"
         post = DiscussionPost("answer", answer, parent=discussion, question=question) if discussion else None
+        count_swears_in_answer = message.chat.id in swear_chats
+        bot_alias = aliases[0].alias if aliases else None
+
+        async def count_delivered_part(response: Message, part: str) -> None:
+            if response.from_user:
+                await record_swears(response, response.from_user, part, name=bot_alias)
+
         with trace_stage("question.text_delivery"):
-            _, linked = await deliver_discussion_text(store, message, text, post, existing=(wait_message,),
-                                                      reply_all=reply_to_source)
+            _, linked = await deliver_discussion_text(
+                store, message, text, post, existing=(wait_message,), reply_all=reply_to_source,
+                keep_words=count_swears_in_answer,
+                on_delivered=count_delivered_part if count_swears_in_answer else None,
+            )
         with trace_stage("question.persist"):
             persisted = await try_save_final_assistant_answer(settings, store, wait_message, text)
         failures = [] if persisted else ["context_persistence_failed"]
@@ -4261,6 +4332,10 @@ async def run_bot(settings: Settings) -> None:
     logging.info("Bot started with LLM provider: %s", settings.resolved_llm_provider)
     worker_task: asyncio.Task[None] | None = None
     report_task: asyncio.Task[None] | None = None
+    swear_chats = profanity_chats(settings)
+    profanity_task = (
+        asyncio.create_task(ProfanityBoardWorker(store.profanity, bot, swear_chats).run()) if swear_chats else None
+    )
     if settings.work_reports_enabled and settings.work_report_chat_ids:
         report_worker = WorkReportWorker(
             settings=settings, store=store, bot=bot, gpu_lock=gpu_lock,
@@ -4293,6 +4368,9 @@ async def run_bot(settings: Settings) -> None:
             tasks_concurrency_limit=POLLING_CONCURRENCY_LIMIT,
         )
     finally:
+        if profanity_task:
+            profanity_task.cancel()
+            await asyncio.gather(profanity_task, return_exceptions=True)
         if report_task:
             report_task.cancel()
             await asyncio.gather(report_task, return_exceptions=True)

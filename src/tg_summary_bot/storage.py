@@ -13,6 +13,7 @@ from pathlib import Path
 import aiosqlite
 
 from tg_summary_bot.media_followups import MediaFollowups
+from tg_summary_bot.profanity import ProfanityStore
 
 from tg_summary_bot.casino import (
     CASINO_MAX_STAKE, CASINO_RULES_VERSION, CASINO_STAKE, CASINO_VARIABLE_RULES_VERSION, SQLITE_MAX_INTEGER,
@@ -288,6 +289,7 @@ class MessageStore:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
         self._write_lock = asyncio.Lock()
+        self.profanity = ProfanityStore(database_path, self._write_lock)
         self.media_followups = MediaFollowups(database_path, self._write_lock)
         self._memory_fts_available = False
         self._participant_facts_fts_available = False
@@ -302,6 +304,7 @@ class MessageStore:
             await self._prepare_connection(db)
             await db.execute("PRAGMA journal_mode=WAL")
             await self.media_followups.init(db)
+            await self.profanity.init(db)
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS chat_voice_settings (
                     chat_id INTEGER PRIMARY KEY,

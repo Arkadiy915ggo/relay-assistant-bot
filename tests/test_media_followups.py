@@ -187,6 +187,29 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("продолжи A" in prompt, "Зелёная подпись" in prompt)
             self.assertEqual("продолжи Б" in prompt, "Соседняя реплика" in prompt)
 
+    async def test_media_followup_preserves_context_and_counts_only_the_delivered_answer(self):
+        self.settings.profanity_chat_ids = {1}
+        self.settings.informal_reply_chat_ids = {1}
+        await self.restart()
+        source = Message()
+        source.photo = [SimpleNamespace(file_id="photo", width=4, height=4, file_size=20)]
+        self.image.recognize.return_value = "Бля, красный зонт"
+        [result] = await self.call("image_command", Message("/ocr", reply=source))
+        self.assertEqual((await self.store.profanity.scoreboard(1)).total, 0)
+
+        self.llm.complete.return_value = "Чёрт, красивый зонт."
+        [answer], prompt = await self.follow(result)
+        self.assertIn("красный зонт", prompt)
+        self.assertIn("допустим свойский тон", self.llm.complete.call_args.kwargs["system"])
+        [rank] = (await self.store.profanity.scoreboard(1, detailed=True)).ranks
+        self.assertEqual((rank.user_id, rank.name, rank.words), (999, "Лис", (("чёрт", 1),)))
+
+        self.llm.complete.return_value = "Красный зонт на удачу."
+        _, prompt = await self.follow(answer, "Придумай подпись")
+        self.assertIn("Бля, красный зонт", prompt)
+        self.assertIn("Чёрт, красивый зонт.", prompt)
+        self.assertEqual((await self.store.profanity.scoreboard(1)).total, 1)
+
     async def test_named_recognition_and_latest_are_topic_scoped(self):
         photo = SimpleNamespace(file_id="photo", width=2, height=2, file_size=1)
         self.router.route.side_effect = [IntentRoute("image"), IntentRoute("question")]

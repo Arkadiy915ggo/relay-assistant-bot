@@ -199,6 +199,7 @@ class Settings:
     work_tasks_enabled: bool = False
     work_task_chat_ids: set[int] = field(default_factory=set)
     work_task_output_dir: Path = Path("data/work_tasks")
+    profanity_chat_ids: set[int] = field(default_factory=set)
     informal_reply_chat_ids: set[int] = field(default_factory=set)
 
     @property
@@ -311,6 +312,7 @@ def load_settings() -> Settings:
         opencode_go_model=os.getenv("OPENCODE_GO_MODEL", "glm-5.3-flash").strip(),
         telegram_bot_token=token,
         allowed_chat_ids=_csv_ints(os.getenv("ALLOWED_CHAT_IDS", "")),
+        profanity_chat_ids=_csv_ints(os.getenv("PROFANITY_CHAT_IDS", "")),
         joke_awards_disabled_chat_ids=_csv_ints(os.getenv("JOKE_AWARDS_DISABLED_CHAT_IDS", "")),
         casino_disabled_chat_ids=_csv_ints(os.getenv("CASINO_DISABLED_CHAT_IDS", "")),
         llm_provider=provider,
