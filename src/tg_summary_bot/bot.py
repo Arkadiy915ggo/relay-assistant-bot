@@ -54,6 +54,7 @@ from tg_summary_bot.observability import (
     update_span_metadata,
 )
 from tg_summary_bot.periods import format_period, parse_period
+from tg_summary_bot.profanity import ProfanityBoardWorker
 from tg_summary_bot.storage import CasinoSpin, CasinoSpinResult, MessageStore, PointBalance, StoredImage, StoredVideo
 from tg_summary_bot.summarizer import Summarizer
 from tg_summary_bot.telegram_delivery import TelegramDeliveryMiddleware
@@ -97,6 +98,10 @@ def telegram_html(text: str) -> str:
 
 def is_allowed(settings: Settings, chat_id: int) -> bool:
     return not settings.allowed_chat_ids or chat_id in settings.allowed_chat_ids
+
+
+def profanity_chats(settings: Settings) -> set[int]:
+    return {chat_id for chat_id in getattr(settings, "profanity_chat_ids", ()) if is_allowed(settings, chat_id)}
 
 
 def joke_awards_enabled(settings: Settings, chat_id: int) -> bool:
@@ -1028,6 +1033,21 @@ async def create_dispatcher(
     work_task_creator: WorkTaskCreator | None = None,
 ) -> Dispatcher:
     dp = ChatOrderedDispatcher()
+    swear_chats = profanity_chats(settings)
+
+    if swear_chats:
+        @dp.message.outer_middleware()
+        async def count_swears(handler, message: Message, data):
+            user = message.from_user
+            text = message.text or message.caption or ""
+            if (message.chat.id in swear_chats and user and not user.is_bot and message.sender_chat is None
+                    and text and not text.startswith("/") and not has_bot_command_entity(message)):
+                try:
+                    await store.profanity.record(message.chat.id, message.message_id, user.id, user.full_name, text)
+                except Exception:
+                    logging.warning("Profanity count failed chat_id=%s", message.chat.id, exc_info=True)
+            return await handler(message, data)
+
     profile_refresh_tasks: set[asyncio.Task[None]] = set()
     profile_refresh_by_chat: dict[int, asyncio.Task[None]] = {}
     profile_refresh_attempted_at: dict[int, float] = {}
@@ -1352,6 +1372,7 @@ async def create_dispatcher(
             "`/create task <описание>` — создать, отправить и закрепить задачу\n"
             if work_tasks_allowed(message.chat.id) else ""
         )
+        swears_help = "`/swears` — дружеская сводка крепких слов\n" if message.chat.id in swear_chats else ""
         await answer_logged(
             message,
             "I store new text messages from this chat and produce short summaries.\n\n"
@@ -1362,6 +1383,7 @@ async def create_dispatcher(
             "`/summary today` - today in UTC\n"
             "`/search [period] <слова>` — найти сообщение в этом чате\n"
             f"{work_task_help}"
+            f"{swears_help}"
             "`/balance` - your joke points in this chat\n"
             "`/top` - top joke points in this chat\n"
             "`/casino [stake|all]` - spin for chat points; default stake: 10\n"
@@ -1607,8 +1629,31 @@ async def create_dispatcher(
             f"max_transcription_format_chars: `{settings.max_transcription_format_chars}`\n"
             f"max_transcription_chars: `{settings.max_transcription_chars}`\n"
             f"leader: `{leader}`\n"
+            f"profanity_counter: `{message.chat.id in swear_chats}`\n"
             f"access_allowed: `{is_allowed(settings, message.chat.id)}`"
         )
+
+    @dp.message(Command("swears"))
+    async def swears_command(message: Message) -> None:
+        if not is_allowed(settings, message.chat.id):
+            return
+        if message.chat.id not in swear_chats:
+            await message.reply("В этом чате счётчик крепких слов выключен.")
+            return
+        reply = message.reply_to_message
+        user = reply.from_user if reply and reply.sender_chat is None else None
+        if reply and (user is None or user.is_bot):
+            await message.reply("Для личной сводки ответь командой на сообщение участника.")
+            return
+        try:
+            board = await store.profanity.scoreboard(
+                message.chat.id, detailed=True, user_id=user.id if user else None,
+            )
+        except Exception:
+            logging.warning("Profanity summary unavailable chat_id=%s", message.chat.id, exc_info=True)
+            await message.reply("Сводка пока недоступна. Попробуй чуть позже.")
+            return
+        await message.reply(board.render(detailed=True, personal=user is not None))
 
     @dp.message(Command("balance"))
     async def balance_command(message: Message) -> None:
@@ -4148,6 +4193,10 @@ async def run_bot(settings: Settings) -> None:
     logging.info("Bot started with LLM provider: %s", settings.resolved_llm_provider)
     worker_task: asyncio.Task[None] | None = None
     report_task: asyncio.Task[None] | None = None
+    swear_chats = profanity_chats(settings)
+    profanity_task = (
+        asyncio.create_task(ProfanityBoardWorker(store.profanity, bot, swear_chats).run()) if swear_chats else None
+    )
     if settings.work_reports_enabled and settings.work_report_chat_ids:
         report_worker = WorkReportWorker(
             settings=settings, store=store, bot=bot, gpu_lock=gpu_lock,
@@ -4180,6 +4229,9 @@ async def run_bot(settings: Settings) -> None:
             tasks_concurrency_limit=POLLING_CONCURRENCY_LIMIT,
         )
     finally:
+        if profanity_task:
+            profanity_task.cancel()
+            await asyncio.gather(profanity_task, return_exceptions=True)
         if report_task:
             report_task.cancel()
             await asyncio.gather(report_task, return_exceptions=True)

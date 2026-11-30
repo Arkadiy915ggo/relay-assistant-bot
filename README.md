@@ -400,6 +400,14 @@ Then add the bot to the target chat.
 
 `/stats` intentionally bypasses `ALLOWED_CHAT_IDS` so it can be used to discover a target `chat_id`. Its response includes `access_allowed: true|false`; this exception does not allow message storage, routed actions, or other commands in a denied chat.
 
+### Profanity counter
+
+Set `PROFANITY_CHAT_IDS=-1001234567890,123456789` in `.env` and restart the bot. Only listed chats that pass `ALLOWED_CHAT_IDS` are counted; an empty list disables the feature. `/stats` shows `profanity_counter: true` when enabled.
+
+- The bot counts occurrences of common Russian swear words in new messages and captions from participants. It skips slash commands and bot messages. It does not backfill old messages, follow edits/deletions, or count voice transcripts. Spelling variants and masked words can be missed.
+- After the first match, the bot posts a scoreboard, pins it if it has Telegram permission, and updates the same message in batches (about every 30 seconds). Totals and the scoreboard ID survive restarts.
+- `/swears` shows a friendly top ten with the most common words per participant. Reply to someone with `/swears` to see their stats even if they are outside the top ten. The counter uses a local word list and SQLite; it does not send chat text to an AI model.
+
 You may keep the normal allowlist configured while discovering another chat. An empty value still allows all chats and can be used for an unrestricted first run:
 
 ```env
