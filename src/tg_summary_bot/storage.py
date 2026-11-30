@@ -12,6 +12,7 @@ from pathlib import Path
 
 import aiosqlite
 
+from tg_summary_bot.media_followups import MediaFollowups
 from tg_summary_bot.profanity import ProfanityStore
 
 from tg_summary_bot.casino import (
@@ -289,6 +290,7 @@ class MessageStore:
         self.database_path = database_path
         self._write_lock = asyncio.Lock()
         self.profanity = ProfanityStore(database_path, self._write_lock)
+        self.media_followups = MediaFollowups(database_path, self._write_lock)
         self._memory_fts_available = False
         self._participant_facts_fts_available = False
         self._message_search_fts_available = False
@@ -301,6 +303,7 @@ class MessageStore:
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
             await db.execute("PRAGMA journal_mode=WAL")
+            await self.media_followups.init(db)
             await self.profanity.init(db)
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS chat_voice_settings (
@@ -718,6 +721,8 @@ class MessageStore:
                 ON videos (chat_id, created_at)
                 """
             )
+            for table in ("images", "videos"):
+                await self._ensure_column(db, table=table, column="message_thread_id", definition="INTEGER")
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS video_recognitions (
@@ -1230,6 +1235,7 @@ class MessageStore:
         file_size: int | None,
         file_name: str | None,
         mime_type: str | None,
+        message_thread_id: int | None = None,
     ) -> None:
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
@@ -1243,8 +1249,8 @@ class MessageStore:
                     INSERT OR REPLACE INTO videos (
                         chat_id, message_id, chat_type, file_id, media_type,
                         sender_id, sender_name, created_at, duration,
-                        file_size, file_name, mime_type
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        file_size, file_name, mime_type, message_thread_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         chat_id,
@@ -1259,6 +1265,7 @@ class MessageStore:
                         file_size,
                         file_name,
                         mime_type,
+                        message_thread_id,
                     ),
                 )
                 await db.commit()
@@ -1277,6 +1284,7 @@ class MessageStore:
         file_size: int | None,
         file_name: str | None,
         mime_type: str | None,
+        message_thread_id: int | None = None,
     ) -> None:
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
@@ -1289,8 +1297,8 @@ class MessageStore:
                     """
                     INSERT OR REPLACE INTO images (
                         chat_id, message_id, chat_type, file_id, media_type,
-                        sender_id, sender_name, created_at, file_size, file_name, mime_type
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        sender_id, sender_name, created_at, file_size, file_name, mime_type, message_thread_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         chat_id,
@@ -1304,6 +1312,7 @@ class MessageStore:
                         file_size,
                         file_name,
                         mime_type,
+                        message_thread_id,
                     ),
                 )
                 await db.commit()
@@ -3234,7 +3243,7 @@ class MessageStore:
             await cursor.close()
         return messages
 
-    async def get_latest_image(self, chat_id: int) -> StoredImage | None:
+    async def get_latest_image(self, chat_id: int, *, topic_id: int = 0) -> StoredImage | None:
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
             db.row_factory = aiosqlite.Row
@@ -3252,11 +3261,11 @@ class MessageStore:
                     file_name,
                     mime_type
                 FROM images
-                WHERE chat_id = ?
+                WHERE chat_id = ? AND COALESCE(message_thread_id, 0) = ?
                 ORDER BY created_at DESC, message_id DESC
                 LIMIT 1
                 """,
-                (chat_id,),
+                (chat_id, topic_id),
             )
             row = await cursor.fetchone()
             await cursor.close()
@@ -3288,7 +3297,7 @@ class MessageStore:
             await cursor.close()
         return _stored_image_from_row(row) if row else None
 
-    async def get_latest_video(self, chat_id: int) -> StoredVideo | None:
+    async def get_latest_video(self, chat_id: int, *, topic_id: int = 0) -> StoredVideo | None:
         async with aiosqlite.connect(self.database_path) as db:
             await self._prepare_connection(db)
             db.row_factory = aiosqlite.Row
@@ -3307,11 +3316,11 @@ class MessageStore:
                     file_name,
                     mime_type
                 FROM videos
-                WHERE chat_id = ?
+                WHERE chat_id = ? AND COALESCE(message_thread_id, 0) = ?
                 ORDER BY created_at DESC, message_id DESC
                 LIMIT 1
                 """,
-                (chat_id,),
+                (chat_id, topic_id),
             )
             row = await cursor.fetchone()
             await cursor.close()

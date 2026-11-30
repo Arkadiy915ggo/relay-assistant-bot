@@ -39,6 +39,7 @@ from tg_summary_bot.intent_router import (
 )
 from tg_summary_bot.joke_awards import JokeSelector
 from tg_summary_bot.llm import build_llm_client
+from tg_summary_bot.media_followups import DiscussionContext, DiscussionPost
 from tg_summary_bot.memory import ChatMemory, MemoryCompressionError, ProfileExtractionError, participant_key, should_use_memory
 from tg_summary_bot.meme_generator import MemeGenerator
 from tg_summary_bot.observability import (
@@ -70,6 +71,7 @@ from tg_summary_bot.work_tasks import MAX_INPUT_CHARS, InsufficientTaskContext, 
 from tg_summary_bot.youtube import (
     YouTubeDownloadError,
     download_youtube_video,
+    youtube_url,
     youtube_url_from_message,
 )
 
@@ -102,6 +104,11 @@ def is_allowed(settings: Settings, chat_id: int) -> bool:
 
 def profanity_chats(settings: Settings) -> set[int]:
     return {chat_id for chat_id in getattr(settings, "profanity_chat_ids", ()) if is_allowed(settings, chat_id)}
+
+
+def informal_replies_enabled(settings: Settings, chat_id: int) -> bool:
+    return (settings.resolved_llm_provider == "ollama"
+            and chat_id in getattr(settings, "informal_reply_chat_ids", ()))
 
 
 def joke_awards_enabled(settings: Settings, chat_id: int) -> bool:
@@ -508,6 +515,7 @@ def extract_addressed_request(
     bot_id: int | None,
     bot_username: str | None,
     normalized_aliases: list[str],
+    require_alias: bool = False,
 ) -> str | None:
     text = message.text or message.caption or ""
     if not text:
@@ -530,6 +538,8 @@ def extract_addressed_request(
                 request = request.replace(entity.extract_from(text), "", 1)
 
     without_aliases = remove_aliases_from_text(request, normalized_aliases)
+    if require_alias and without_aliases is None:
+        return None
     if without_aliases is not None:
         addressed = True
         request = without_aliases
@@ -824,6 +834,76 @@ async def edit_text_logged(
         response_message=message,
         source_message=source_message,
     )
+
+
+def discussion_topic(message: Message) -> int:
+    if getattr(message, "forum_topic_created", None):
+        return message.message_id
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id and getattr(message, "is_topic_message", False):
+        return thread_id
+    # Telegram also sets message_thread_id for ordinary reply chains in General.
+    return 1 if getattr(message.chat, "is_forum", False) else 0
+
+
+def same_discussion_scope(message: Message, other: Message) -> bool:
+    return message.chat.id == other.chat.id and discussion_topic(message) == discussion_topic(other)
+
+
+async def link_discussion_part(store: MessageStore, message: Message, post: DiscussionPost,
+                               first_id: int, part_id: int, *, formatted: bool = False) -> bool:
+    try:
+        await store.media_followups.record_part(
+            message.chat.id, discussion_topic(message), first_id, part_id, post, formatted=formatted,
+        )
+    except Exception:
+        logging.exception("Discussion link failed chat_id=%s message_id=%s", message.chat.id, part_id)
+        return False
+    return True
+
+
+async def deliver_discussion_text(
+    store: MessageStore, message: Message, text: str, post: DiscussionPost | None,
+    *, existing: tuple[Message, ...] = (), reply_first: bool = False,
+    reply_all: bool = False, formatted: bool = False,
+    keep_words: bool = False, on_delivered: Callable[[Message, str], Awaitable[None]] | None = None,
+) -> tuple[list[Message], bool]:
+    responses: list[Message] = []
+    linked = True
+    for index, part in enumerate(split_telegram_text(text, keep_words=keep_words)):
+        if index < len(existing):
+            response = existing[index]
+            await edit_text_logged(response, part, source_message=message)
+        elif reply_all or (reply_first and index == 0):
+            response = await reply_logged(message, part)
+        else:
+            response = await answer_logged(message, part)
+        responses.append(response)
+        if on_delivered is not None:
+            await on_delivered(response, part)
+        if post is not None:
+            ok = await link_discussion_part(store, message, post, responses[0].message_id,
+                                            response.message_id, formatted=formatted)
+            linked = linked and ok
+    if not linked:
+        await answer_logged(message, "Не все части удалось связать с источником для дальнейших ответов.")
+    return responses, linked
+
+
+def recognition_outcome(operation: str, response_id: int, *, persisted: bool | None, linked: bool,
+                        cache_hit: bool | None = None, cache_persisted: bool = True) -> OperationOutcome:
+    failures = []
+    if not cache_persisted:
+        failures.append("cache")
+    if persisted is False:
+        failures.append("context")
+    if not linked:
+        failures.append("discussion_link")
+    reason = "no_results" if persisted is None else "ok"
+    if failures:
+        reason = "_and_".join(failures) + "_persistence_failed"
+    return OperationOutcome(operation, "partial" if failures else "succeeded", reason,
+                            persisted=persisted, cache_hit=cache_hit, response_message_id=response_id)
 
 
 def valid_slot_dice(sent: object, *, chat_id: int) -> tuple[int, int] | None:
@@ -1188,7 +1268,7 @@ async def create_dispatcher(
         action: Awaitable[OperationOutcome | None],
         *,
         started: float,
-    ) -> None:
+    ) -> OperationOutcome:
         try:
             result = await action
         except Exception as exc:
@@ -1230,6 +1310,7 @@ async def create_dispatcher(
             provider=settings.resolved_llm_provider,
             model=resolved_intent_router_model(settings),
         )
+        return outcome
 
     @trace_operation(name="telegram.command")
     async def execute_slash_operation(
@@ -1404,6 +1485,8 @@ async def create_dispatcher(
             "`/question 24h <text>` - chat with the assistant using recent context\n"
             "`/ask [period] <question>` — то же, что /question\n"
             "`/ask voice [period] <question>` — текстовый ответ и его озвучка\n"
+            "Чтобы обсудить сообщение или результат распознавания, отвечайте с алиасом из `/alias list`, "
+            "например: «Лис, что думаешь?». Для продолжения снова назовите бота или используйте `/ask`.\n"
             "`/voice <текст>` — озвучить текст; `/voice_type [id|reset]` — голос чата\n"
             "`/alias add <name[, name]>` - add chat names for the bot\n"
             "`/alias list` - show configured bot names\n"
@@ -1643,6 +1726,7 @@ async def create_dispatcher(
             f"max_transcription_chars: `{settings.max_transcription_chars}`\n"
             f"leader: `{leader}`\n"
             f"profanity_counter: `{message.chat.id in swear_chats}`\n"
+            f"informal_replies: `{is_allowed(settings, message.chat.id) and informal_replies_enabled(settings, message.chat.id)}`\n"
             f"access_allowed: `{is_allowed(settings, message.chat.id)}`"
         )
 
@@ -2117,6 +2201,17 @@ async def create_dispatcher(
             ),
         )
 
+    async def replied_discussion(message: Message, bot_id: int | None) -> DiscussionContext | None:
+        reply = message.reply_to_message
+        if not reply or not same_discussion_scope(message, reply):
+            return None
+        sender = reply.from_user
+        return await store.media_followups.resolve(
+            message.chat.id, discussion_topic(message), reply.message_id,
+            delivered=bool(sender and sender.id == bot_id), sender_id=sender.id if sender else None,
+            video_note=bool(reply.video_note),
+        )
+
     async def answer_chat_question(
         message: Message,
         *,
@@ -2125,6 +2220,7 @@ async def create_dispatcher(
         reply_to_source: bool = False,
         exclude_message_id: int | None = None,
         voice_preset: VoicePreset | None = None,
+        discussion: DiscussionContext | None = None,
     ) -> OperationOutcome:
         if not is_allowed(settings, message.chat.id):
             return OperationOutcome("question", "rejected", "access_denied")
@@ -2140,17 +2236,39 @@ async def create_dispatcher(
                 response_message_id=response.message_id,
             )
 
+        reply = message.reply_to_message
+        if discussion is None and reply is not None:
+            if not same_discussion_scope(message, reply):
+                await reply_logged(message, "Это сообщение недоступно в текущей теме.")
+                return OperationOutcome("question", "rejected", "different_topic")
+            media_reply = image_payload(reply) or video_payload(reply) or audio_file_id(reply)
+            try:
+                discussion = await replied_discussion(message, getattr(getattr(message, "bot", None), "id", None))
+                if discussion is None and not media_reply:
+                    source_text = (reply.text or reply.caption or "").strip()
+                    if source_text:
+                        discussion = await store.media_followups.snapshot_text(
+                            message.chat.id, discussion_topic(message), message.message_id, reply.message_id,
+                            source_text,
+                        )
+            except Exception:
+                logging.exception("Discussion lookup failed chat_id=%s", message.chat.id)
+                await reply_logged(message, "Не удалось прочитать контекст сообщения. Попробуйте позже.")
+                return OperationOutcome("question", "failed", "discussion_lookup_failed")
+            if discussion is None and media_reply:
+                await reply_logged(message, "Для этого источника нет доступного результата распознавания.")
+                return OperationOutcome("question", "rejected", "missing_recognition")
         if reply_to_source:
             wait_message = await reply_logged(message, "Thinking...")
         else:
             wait_message = await answer_logged(message, "Thinking...")
         now = datetime.now(timezone.utc)
         since = now - period
-        use_memory = should_use_memory(period, chat_memory)
+        use_memory = discussion is None and should_use_memory(period, chat_memory)
         raw_since = chat_memory.recent_since(now) if use_memory and chat_memory else since
         if raw_since < since:
             raw_since = since
-        messages = await store.get_messages_since(
+        messages = [] if discussion is not None else await store.get_messages_since(
             chat_id=message.chat.id,
             since=raw_since,
             limit_chars=settings.max_summary_input_chars,
@@ -2201,7 +2319,7 @@ async def create_dispatcher(
                                     limit_chars=settings.max_summary_input_chars,
                                 )
                             context_messages = messages
-                    if chat_memory:
+                    if chat_memory and discussion is None:
                         participant_keys, participant_names = participant_refs_for_context(message)
                         profile_context = await chat_memory.participant_context(
                             chat_id=message.chat.id,
@@ -2226,6 +2344,8 @@ async def create_dispatcher(
                         format_period(period_raw),
                         question,
                         bot_names=[item.alias for item in aliases],
+                        discussion=discussion,
+                        informal_reply=informal_replies_enabled(settings, message.chat.id),
                     )
                 finally:
                     with trace_stage("question.unload"):
@@ -2253,21 +2373,26 @@ async def create_dispatcher(
             period_raw,
             time.perf_counter() - started,
         )
-        text = f"**Answer for {format_period(period_raw)}**\n{answer}"
+        text = answer if discussion else f"**Answer for {format_period(period_raw)}**\n{answer}"
+        post = DiscussionPost("answer", answer, parent=discussion, question=question) if discussion else None
         count_swears_in_answer = message.chat.id in swear_chats
-        parts = split_telegram_text(text, keep_words=count_swears_in_answer)
+        bot_alias = aliases[0].alias if aliases else None
+
+        async def count_delivered_part(response: Message, part: str) -> None:
+            if response.from_user:
+                await record_swears(response, response.from_user, part, name=bot_alias)
+
         with trace_stage("question.text_delivery"):
-            await edit_text_logged(wait_message, parts[0], source_message=message)
-            if count_swears_in_answer and wait_message.from_user:
-                await record_swears(wait_message, wait_message.from_user, parts[0],
-                                    name=aliases[0].alias if aliases else None)
-            for part in parts[1:]:
-                response = await (reply_logged if reply_to_source else answer_logged)(message, part)
-                if count_swears_in_answer and response.from_user:
-                    await record_swears(response, response.from_user, part, name=aliases[0].alias if aliases else None)
+            _, linked = await deliver_discussion_text(
+                store, message, text, post, existing=(wait_message,), reply_all=reply_to_source,
+                keep_words=count_swears_in_answer,
+                on_delivered=count_delivered_part if count_swears_in_answer else None,
+            )
         with trace_stage("question.persist"):
             persisted = await try_save_final_assistant_answer(settings, store, wait_message, text)
         failures = [] if persisted else ["context_persistence_failed"]
+        if not linked:
+            failures.append("discussion_link_failed")
         speech_metadata: dict[str, object] | None = {"voice_id": voice_preset.id} if voice_preset else None
         if voice_preset:
             spoken = speech_text(answer)
@@ -2278,6 +2403,9 @@ async def create_dispatcher(
                 speech = await deliver_speech(message, spoken, voice_preset, persist_text=False)
                 speech_metadata.update(speech.metadata or {})
                 speech_metadata["voice_response_message_id"] = speech.response_message_id
+                if post and speech.response_message_id:
+                    if not await link_discussion_part(store, message, post, wait_message.message_id, speech.response_message_id):
+                        failures.append("voice_discussion_link_failed")
                 if speech.status != "succeeded":
                     failures.append(speech.reason)
                     await reply_logged(message, "Текстовый ответ готов, но отправить озвучку не удалось.")
@@ -2304,14 +2432,35 @@ async def create_dispatcher(
             return False
         bot_id, bot_username = await get_bot_identity(bot)
         aliases = await store.get_chat_bot_aliases(message.chat.id)
-        request = extract_addressed_request(
-            message,
-            bot_id=bot_id,
-            bot_username=bot_username,
-            normalized_aliases=[item.normalized_alias for item in aliases],
-        )
+        names = [item.normalized_alias for item in aliases]
+        request = extract_addressed_request(message, bot_id=bot_id, bot_username=bot_username,
+                                            normalized_aliases=names)
         if request is None:
             return False
+        discussion = None
+        reply = message.reply_to_message
+        image_reply = False
+        video_reply = False
+        replied_youtube = None
+        if reply and same_discussion_scope(message, reply):
+            image_reply = image_payload(reply) is not None
+            video_reply = video_payload(reply) is not None
+            if not image_reply and not video_reply:
+                replied_youtube = youtube_url(message_text(reply))
+            try:
+                discussion = await replied_discussion(message, bot_id)
+            except Exception:
+                logging.exception("Discussion lookup failed chat_id=%s", message.chat.id)
+                await reply_logged(message, "Не удалось прочитать контекст сообщения. Попробуйте позже.")
+                return True
+            entities = message.entities if message.text else message.caption_entities
+            if (discussion or image_reply or video_reply or message_text(reply)) and entities:
+                # Mentions alone can address the general router, but a discussion
+                # requires a configured alias outside the bot's Telegram mention.
+                request = extract_addressed_request(message, bot_id=bot_id, bot_username=bot_username,
+                                                    normalized_aliases=names, require_alias=True)
+                if request is None:
+                    return False
         if not request:
             await reply_logged(message, "Да? Напишите, что нужно сделать.")
             log_operation_outcome(
@@ -2353,7 +2502,8 @@ async def create_dispatcher(
                 model=resolved_intent_router_model(settings),
             )
             return True
-        if should_generate_surprise_meme(
+        needs_recognition = discussion is None and (image_reply or video_reply or replied_youtube)
+        if discussion is None and not needs_recognition and should_generate_surprise_meme(
             route=route,
             request=request,
             has_image=has_current_or_replied_image(message),
@@ -2367,15 +2517,33 @@ async def create_dispatcher(
                 started=started,
             )
             return True
-        if not route.valid or route.action == "none":
+        if not route.valid or route.action in {"none", "question"}:
+            if needs_recognition and reply:
+                if image_reply:
+                    operation = "image"
+                    recognize = run_image(message, bot, routed=True)
+                else:
+                    operation = "video"
+                    recognize = run_video(message, bot, routed=True, youtube=replied_youtube)
+                recognition = await execute_routed_operation(message, route, operation, recognize, started=started)
+                if recognition.status not in {"succeeded", "partial"}:
+                    return True  # The recognition handler already explained the failure.
+                try:
+                    discussion = await replied_discussion(message, bot_id)
+                except Exception:
+                    logging.exception("Discussion lookup failed after recognition chat_id=%s", message.chat.id)
+                if discussion is None:
+                    await reply_logged(message, "Распознавание готово, но его контекст недоступен для ответа.")
+                    return True
             await execute_routed_operation(
                 message,
                 route,
                 "question",
                 answer_chat_question(
                     message,
-                    period_raw=settings.default_summary_period,
+                    period_raw=(route.period if route.valid else None) or settings.default_summary_period,
                     question=request,
+                    discussion=discussion,
                     reply_to_source=True,
                     exclude_message_id=message.message_id,
                 ),
@@ -2385,21 +2553,6 @@ async def create_dispatcher(
         if route.action == "search":
             await execute_routed_operation(
                 message, route, "search", run_search(message, request, period=route.period), started=started,
-            )
-            return True
-        if route.action == "question":
-            await execute_routed_operation(
-                message,
-                route,
-                "question",
-                answer_chat_question(
-                    message,
-                    period_raw=route.period or settings.default_summary_period,
-                    question=request,
-                    reply_to_source=True,
-                    exclude_message_id=message.message_id,
-                ),
-                started=started,
             )
             return True
         if route.action == "summary":
@@ -2599,6 +2752,7 @@ async def create_dispatcher(
             )
 
         text = format_wiki_results(search_query, results)
+        post = DiscussionPost("Wikipedia", text, source_id=message.message_id) if results else None
         persisted: bool | None = None
         if results:
             persisted = await try_save_generated_context(
@@ -2611,17 +2765,8 @@ async def create_dispatcher(
                 kind="wiki_result",
             )
             text = text + f"\n\n{generated_context_note(persisted)}"
-        parts = split_telegram_text(text)
-        await edit_text_logged(wait_message, parts[0], source_message=message)
-        for part in parts[1:]:
-            await answer_logged(message, part)
-        return OperationOutcome(
-            "wiki",
-            "succeeded" if persisted is not False else "partial",
-            "ok" if results and persisted else "no_results" if not results else "context_persistence_failed",
-            persisted=persisted,
-            response_message_id=wait_message.message_id,
-        )
+        _, linked = await deliver_discussion_text(store, message, text, post, existing=(wait_message,))
+        return recognition_outcome("wiki", wait_message.message_id, persisted=persisted, linked=linked)
 
     @dp.message(Command("wiki"))
     async def wiki_command(message: Message) -> None:
@@ -2640,6 +2785,9 @@ async def create_dispatcher(
     ) -> OperationOutcome:
         if not is_allowed(settings, message.chat.id):
             return OperationOutcome("image", "rejected", "access_denied")
+        if message.reply_to_message and not same_discussion_scope(message, message.reply_to_message):
+            await reply_logged(message, "Запросите распознавание в теме исходного изображения.")
+            return OperationOutcome("image", "rejected", "different_topic")
         if not settings.image_recognition_model:
             response = await answer_logged(
                 message,
@@ -2728,17 +2876,11 @@ async def create_dispatcher(
             f"{generated_context_note(persisted)}\n\n"
             f"{result}"
         )
-        parts = split_telegram_text(text)
-        await edit_text_logged(wait_message, parts[0], source_message=message)
-        for part in parts[1:]:
-            await answer_logged(message, part)
-        return OperationOutcome(
-            "image",
-            "succeeded" if persisted else "partial",
-            "ok" if persisted else "context_persistence_failed",
-            persisted=persisted,
-            response_message_id=wait_message.message_id,
+        _, linked = await deliver_discussion_text(
+            store, message, text, DiscussionPost("Изображение", result, source_id=image.message_id),
+            existing=(wait_message,),
         )
+        return recognition_outcome("image", wait_message.message_id, persisted=persisted, linked=linked)
 
     @dp.message(Command("image", "ocr"))
     async def image_command(message: Message, bot: Bot) -> None:
@@ -2746,6 +2888,9 @@ async def create_dispatcher(
 
     async def run_meme(message: Message, bot: Bot) -> None:
         if not is_allowed(settings, message.chat.id):
+            return
+        if message.reply_to_message and not same_discussion_scope(message, message.reply_to_message):
+            await reply_logged(message, "Запросите мем в теме исходного изображения.")
             return
         if not settings.meme_enabled:
             await answer_logged(message, "Meme generation is disabled: `MEME_ENABLED=false`.")
@@ -2940,24 +3085,12 @@ async def create_dispatcher(
                 f"{generated_context_note(persisted)}\n\n"
                 f"{cached.result}"
             )
-            response_message_id = wait_message.message_id if wait_message else None
-            for index, part in enumerate(split_telegram_text(text)):
-                if index == 0 and wait_message:
-                    await edit_text_logged(wait_message, part, source_message=request_message)
-                elif index == 0 and status_as_reply:
-                    response = await reply_logged(request_message, part)
-                    response_message_id = response.message_id
-                else:
-                    response = await answer_logged(request_message, part)
-                    if index == 0:
-                        response_message_id = response.message_id
-            return OperationOutcome(
-                "video",
-                "succeeded" if persisted else "partial",
-                "ok" if persisted else "context_persistence_failed",
-                persisted=persisted,
-                cache_hit=True,
-                response_message_id=response_message_id,
+            responses, linked = await deliver_discussion_text(
+                store, request_message, text, DiscussionPost("Видео", cached.result, source_id=video.message_id),
+                existing=(wait_message,) if wait_message else (), reply_first=status_as_reply,
+            )
+            return recognition_outcome(
+                "video", responses[0].message_id, persisted=persisted, linked=linked, cache_hit=True,
             )
 
         update_span_metadata({"cache_hit": False})
@@ -3077,22 +3210,13 @@ async def create_dispatcher(
             f"{generated_context_note(persisted)}\n\n"
             f"{result}"
         )
-        parts = split_telegram_text(text)
-        await edit_text_logged(wait_message, parts[0], source_message=request_message)
-        for part in parts[1:]:
-            await answer_logged(request_message, part)
-        failures = []
-        if not cache_persisted:
-            failures.append("cache")
-        if not persisted:
-            failures.append("context")
-        return OperationOutcome(
-            "video",
-            "succeeded" if not failures else "partial",
-            "ok" if not failures else "_and_".join(failures) + "_persistence_failed",
-            persisted=persisted,
-            cache_hit=False,
-            response_message_id=wait_message.message_id,
+        _, linked = await deliver_discussion_text(
+            store, request_message, text, DiscussionPost("Видео", result, source_id=video.message_id),
+            existing=(wait_message,),
+        )
+        return recognition_outcome(
+            "video", wait_message.message_id, persisted=persisted, linked=linked,
+            cache_hit=False, cache_persisted=cache_persisted,
         )
 
     async def run_youtube_video(
@@ -3101,6 +3225,7 @@ async def create_dispatcher(
         url: str,
         *,
         routed: bool = False,
+        source_id: int | None = None,
     ) -> OperationOutcome:
         if not settings.video_recognition_model:
             response = await answer_logged(
@@ -3225,17 +3350,13 @@ async def create_dispatcher(
             f"**YouTube video recognition: {downloaded.title}**\n"
             f"{generated_context_note(persisted)}\n\n{result}"
         )
-        parts = split_telegram_text(text)
-        await edit_text_logged(wait_message, parts[0], source_message=message)
-        for part in parts[1:]:
-            await answer_logged(message, part)
-        return OperationOutcome(
-            "video",
-            "succeeded" if persisted else "partial",
-            "ok" if persisted else "context_persistence_failed",
-            persisted=persisted,
-            cache_hit=False,
-            response_message_id=wait_message.message_id,
+        _, linked = await deliver_discussion_text(
+            store, message, text,
+            DiscussionPost("YouTube", f"{downloaded.title}\n{result}", source_id=source_id or message.message_id),
+            existing=(wait_message,),
+        )
+        return recognition_outcome(
+            "video", wait_message.message_id, persisted=persisted, linked=linked, cache_hit=False,
         )
 
     async def run_video(
@@ -3247,6 +3368,9 @@ async def create_dispatcher(
     ) -> OperationOutcome:
         if not is_allowed(settings, message.chat.id):
             return OperationOutcome("video", "rejected", "access_denied")
+        if message.reply_to_message and not same_discussion_scope(message, message.reply_to_message):
+            await reply_logged(message, "Запросите распознавание в теме исходного видео.")
+            return OperationOutcome("video", "rejected", "different_topic")
 
         if message.reply_to_message:
             video = await resolve_video_for_command(store, message)
@@ -3255,10 +3379,12 @@ async def create_dispatcher(
             if not video and youtube:
                 return await run_youtube_video(message, bot, youtube, routed=routed)
             if not video:
-                video = await store.get_latest_video(message.chat.id)
+                video = await store.get_latest_video(message.chat.id, topic_id=discussion_topic(message))
         if not video:
             if youtube:
-                return await run_youtube_video(message, bot, youtube, routed=routed)
+                reply = message.reply_to_message
+                source_id = reply.message_id if reply and youtube_url(message_text(reply)) == youtube else None
+                return await run_youtube_video(message, bot, youtube, routed=routed, source_id=source_id)
             response = await answer_logged(
                 message,
                 "No video found. Reply to a video with `/video`, or send `/video` after a video.",
@@ -3426,7 +3552,7 @@ async def create_dispatcher(
         if not formatted:
             return
 
-        await save_message_text(
+        persisted = await try_save_generated_context(
             settings,
             store,
             source_message,
@@ -3439,22 +3565,16 @@ async def create_dispatcher(
         format_elapsed = time.perf_counter() - started
         text = (
             f"**Voice transcription from {voice_sender_name}**\n"
-            f"Saved for summaries in {transcription_elapsed:.1f} sec.\n"
+            f"{generated_context_note(persisted)} ({transcription_elapsed:.1f} sec.)\n"
             f"Formatted by `{transcript_formatter.model_name}` in {format_elapsed:.1f} sec.\n\n"
             f"{formatted}"
         )
-        parts = split_telegram_text(text)
-        for index, part in enumerate(parts):
-            if index < len(response_messages):
-                await edit_text_logged(
-                    response_messages[index],
-                    part,
-                    source_message=request_message,
-                )
-            else:
-                response_messages.append(await answer_logged(request_message, part))
-
-        for old_message in response_messages[len(parts) :]:
+        edited, _ = await deliver_discussion_text(
+            store, request_message, text,
+            DiscussionPost("Расшифровка", formatted, source_id=source_message.message_id),
+            existing=tuple(response_messages), formatted=True,
+        )
+        for old_message in response_messages[len(edited) :]:
             await edit_text_logged(
                 old_message,
                 "Formatted transcript was merged into the previous message.",
@@ -3472,6 +3592,9 @@ async def create_dispatcher(
     ) -> None:
         request_message = request_message or source_message
         if not is_allowed(settings, request_message.chat.id):
+            return
+        if not same_discussion_scope(request_message, source_message):
+            await reply_logged(request_message, "Запросите расшифровку в теме исходного сообщения.")
             return
         if source_message.from_user and source_message.from_user.id == bot.id:
             if notify_disabled:
@@ -3565,11 +3688,10 @@ async def create_dispatcher(
             f"{persistence_text}\n\n"
             f"{transcript}"
         )
-        parts = split_telegram_text(text)
-        response_messages = [status_message]
-        await edit_text_logged(status_message, parts[0], source_message=request_message)
-        for part in parts[1:]:
-            response_messages.append(await answer_logged(request_message, part))
+        response_messages, _ = await deliver_discussion_text(
+            store, request_message, text, DiscussionPost("Расшифровка", transcript, source_id=source_message.message_id),
+            existing=(status_message,),
+        )
 
         if transcript_formatter:
             asyncio.create_task(
@@ -3749,7 +3871,7 @@ async def resolve_image_for_command(store: MessageStore, message: Message) -> St
     current_image = image_from_message(message)
     if current_image:
         return current_image
-    return await store.get_latest_image(message.chat.id)
+    return await store.get_latest_image(message.chat.id, topic_id=discussion_topic(message))
 
 
 async def resolve_video_for_command(store: MessageStore, message: Message) -> StoredVideo | None:
@@ -3767,7 +3889,7 @@ async def resolve_video_for_command(store: MessageStore, message: Message) -> St
     current_video = video_from_message(message)
     if current_video:
         return current_video
-    return await store.get_latest_video(message.chat.id)
+    return await store.get_latest_video(message.chat.id, topic_id=discussion_topic(message))
 
 
 async def save_incoming_message(settings: Settings, store: MessageStore, message: Message) -> None:
@@ -3803,6 +3925,7 @@ async def save_incoming_image(settings: Settings, store: MessageStore, message: 
         chat_type=str(message.chat.type),
         file_id=file_id,
         media_type=media_type,
+        message_thread_id=discussion_topic(message) or None,
         sender_id=sender_id,
         sender_name=name,
         created_at=message.date,
@@ -3828,6 +3951,7 @@ async def save_incoming_video(settings: Settings, store: MessageStore, message: 
         chat_type=str(message.chat.type),
         file_id=file_id,
         media_type=media_type,
+        message_thread_id=discussion_topic(message) or None,
         sender_id=sender_id,
         sender_name=name,
         created_at=message.date,
@@ -3839,11 +3963,7 @@ async def save_incoming_video(settings: Settings, store: MessageStore, message: 
 
 
 async def save_message_topic(store: MessageStore, message: Message) -> int | None:
-    thread_id = getattr(message, "message_thread_id", None)
-    if not thread_id and getattr(message, "forum_topic_created", None):
-        thread_id = message.message_id
-    if not thread_id and getattr(message.chat, "is_forum", False):
-        thread_id = 1  # Telegram's General topic.
+    thread_id = discussion_topic(message) or None
     if thread_id:
         event = getattr(message, "forum_topic_created", None) or getattr(message, "forum_topic_edited", None)
         from_root = False

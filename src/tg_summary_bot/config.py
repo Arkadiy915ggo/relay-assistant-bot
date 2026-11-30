@@ -200,6 +200,7 @@ class Settings:
     work_task_chat_ids: set[int] = field(default_factory=set)
     work_task_output_dir: Path = Path("data/work_tasks")
     profanity_chat_ids: set[int] = field(default_factory=set)
+    informal_reply_chat_ids: set[int] = field(default_factory=set)
 
     @property
     def resolved_llm_provider(self) -> str:
@@ -326,6 +327,7 @@ def load_settings() -> Settings:
         ollama_num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "32768")),
         ollama_num_predict=int(os.getenv("OLLAMA_NUM_PREDICT", "800")),
         question_model=os.getenv("QUESTION_MODEL", "").strip(),
+        informal_reply_chat_ids=_csv_ints(os.getenv("INFORMAL_REPLY_CHAT_IDS", "")),
         intent_router_model=os.getenv("INTENT_ROUTER_MODEL", "").strip(),
         compare_models=_csv_strings(os.getenv("COMPARE_MODELS", "")),
         database_path=Path(os.getenv("DATABASE_PATH", "data/messages.sqlite3")),
