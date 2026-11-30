@@ -1403,7 +1403,7 @@ async def create_dispatcher(
             since = datetime.now(timezone.utc) - parse_period(period) if period else None
             if not query.strip() or len(query) > 500:
                 raise ValueError("invalid search query")
-            await reply_logged(message, "Ищу кандидатов по всей сохранённой истории, затем проверю их смысл и контекст с помощью ИИ. Это может занять несколько минут.")
+            await reply_logged(message, "Ищу…")
             result = await semantic_search(
                 store, chat_assistant.llm, gpu_lock,
                 chat_id=message.chat.id, query=query, before_id=message.message_id,
