@@ -25,23 +25,35 @@ def prefix(word: str) -> str:
 async def init_search_index(db: aiosqlite.Connection) -> bool:
     await db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_search_replies
         ON messages(chat_id, reply_to_message_id, message_id) WHERE reply_to_message_id IS NOT NULL""")
-    cursor = await db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_search_fts'")
-    exists = await cursor.fetchone()
-    await cursor.close()
+    trigger_names = ('messages_search_insert', 'messages_search_delete', 'messages_search_update')
+    await db.execute('SAVEPOINT search_index_init')
     try:
-        await db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS messages_search_fts USING fts5(text, tokenize='unicode61')")
+        await db.execute('CREATE VIRTUAL TABLE temp.search_fts_probe USING fts5(text)')
     except aiosqlite.OperationalError as exc:
-        if 'no such module' not in str(exc).lower():
+        if 'no such module: fts5' not in str(exc).lower():
             raise
+        # Missing triggers are the durable rebuild marker. Do not touch the
+        # inaccessible virtual table on this SQLite build.
+        for name in trigger_names:
+            await db.execute(f'DROP TRIGGER IF EXISTS {name}')
+        await db.execute('RELEASE search_index_init')
         return False
+    await db.execute('DROP TABLE temp.search_fts_probe')
+    async with db.execute("""SELECT count(*) FROM sqlite_master
+            WHERE (type='trigger' AND name IN (?,?,?)) OR (type='table' AND name='messages_search_fts')""",
+            trigger_names) as cursor:
+        schema_count, = await cursor.fetchone()
+    await db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS messages_search_fts USING fts5(text, tokenize='unicode61')")
     for name, event, body in (
         ('insert', 'AFTER INSERT', "INSERT INTO messages_search_fts(rowid,text) VALUES(new.rowid,replace(replace(new.text,'ё','е'),'Ё','Е'));"),
         ('delete', 'AFTER DELETE', "DELETE FROM messages_search_fts WHERE rowid=old.rowid;"),
         ('update', 'AFTER UPDATE', "DELETE FROM messages_search_fts WHERE rowid=old.rowid; INSERT INTO messages_search_fts(rowid,text) VALUES(new.rowid,replace(replace(new.text,'ё','е'),'Ё','Е'));"),
     ):
         await db.execute(f"CREATE TRIGGER IF NOT EXISTS messages_search_{name} {event} ON messages BEGIN {body} END")
-    if not exists:
+    if schema_count != 4:
+        await db.execute("DELETE FROM messages_search_fts")
         await db.execute("INSERT INTO messages_search_fts(rowid,text) SELECT rowid,replace(replace(text,'ё','е'),'Ё','Е') FROM messages")
+    await db.execute('RELEASE search_index_init')
     return True
 
 
@@ -57,10 +69,24 @@ async def retrieve_candidates(
         return []
     deadline = time.monotonic() + 10
     await db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-    scope = """m.chat_id=? AND m.message_id<? AND (? IS NULL OR m.sender_id=?)
-        AND (? IS NULL OR m.created_at>=?)
-        AND (m.origin='legacy' OR (m.origin='incoming' AND m.kind IN ('text','caption','voice_transcript')))"""
-    params = (chat_id, before_id, sender_id, sender_id, since.isoformat() if since else None, since.isoformat() if since else None)
+    def scope(alias: str) -> str:
+        return f"""{alias}.chat_id=? AND {alias}.message_id<? AND (? IS NULL OR {alias}.created_at>=?)
+            AND ({alias}.origin='legacy' OR ({alias}.origin='incoming'
+            AND {alias}.kind IN ('text','caption','voice_transcript')))"""
+
+    cutoff = since.isoformat() if since else None
+    bounds = (chat_id, before_id, cutoff, cutoff)
+    selectable = scope('m')
+    params = bounds
+    if sender_id is not None:
+        selectable += ' AND m.sender_id=?'
+        params += (sender_id,)
+    # A different author's question is lookup-only. Require an eligible reply
+    # from this user before letting that question compete for an anchor slot.
+    parent_scope = f"""{scope('m')} AND m.sender_id IS NOT ? AND EXISTS (
+        SELECT 1 FROM messages r WHERE r.reply_to_message_id=m.message_id
+        AND {scope('r')} AND r.sender_id=?)"""
+    parent_scores: dict[int, float] = {}
     scores: dict[int, float] = {}
     sources: dict[int, dict] = {}
     original_words = terms(queries[0])
@@ -83,34 +109,38 @@ async def retrieve_candidates(
             return coverage
 
         await db.create_function('search_candidate_score', 1, score)
-        if fts:
-            match = ' OR '.join(f'"{word}"*' for word in group)
-            cursor = await db.execute(
-                f"""SELECT m.* FROM messages_search_fts JOIN messages m ON m.rowid=messages_search_fts.rowid
-                    WHERE messages_search_fts MATCH ? AND {scope}
-                    ORDER BY search_candidate_score(m.text) DESC, bm25(messages_search_fts), m.message_id DESC LIMIT ?""",
-                (match, *params, limit),
-            )
-        else:
-            cursor = await db.execute(
-                f"SELECT m.* FROM messages m WHERE {scope} AND search_candidate_score(m.text)>0 ORDER BY search_candidate_score(m.text) DESC,m.message_id DESC LIMIT ?",
-                (*params, limit),
-            )
-        rows = await cursor.fetchall()
-        await cursor.close()
+        async def ranked(where: str, bindings: tuple, count: int, columns: str):
+            if fts:
+                match = ' OR '.join(f'"{word}"*' for word in group)
+                sql = f"""SELECT {columns} FROM messages_search_fts JOIN messages m ON m.rowid=messages_search_fts.rowid
+                    WHERE messages_search_fts MATCH ? AND {where}
+                    ORDER BY search_candidate_score(m.text) DESC, bm25(messages_search_fts), m.message_id DESC LIMIT ?"""
+                bindings = (match, *bindings)
+            else:
+                sql = f"""SELECT {columns} FROM messages m WHERE {where} AND search_candidate_score(m.text)>0
+                    ORDER BY search_candidate_score(m.text) DESC,m.message_id DESC LIMIT ?"""
+            async with db.execute(sql, (*bindings, count)) as cursor:
+                return await cursor.fetchall()
+
+        rows = await ranked(selectable, params, limit, 'm.*')
         for rank, row in enumerate(rows):
             mid = row['message_id']
             sources[mid] = dict(row)
             scores[mid] = scores.get(mid, 0) + 1 / (30 + rank)
             if group == original and rank < 5:
                 protected.append(mid)
+        if sender_id is not None:
+            parents = await ranked(parent_scope, (*bounds, sender_id, *bounds, sender_id), 5, 'm.message_id')
+            for rank, (mid,) in enumerate(parents):
+                parent_scores[mid] = parent_scores.get(mid, 0) + 1 / (30 + rank)
     lexical = list(dict.fromkeys([*protected, *sorted(scores, key=lambda mid: (-scores[mid], -mid))]))
     # A short reply (e.g. just a URL) may share no terms with the query.
     # Share five reply slots between anchors; keep the same scope and total budget.
     anchors = lexical[:min(5, limit)]
     reply_lists = []
-    for mid in anchors:
-        async with db.execute(f"""SELECT m.* FROM messages m WHERE {scope}
+    parents = sorted(parent_scores, key=lambda mid: (-parent_scores[mid], -mid))[:5]
+    for mid in [*parents, *anchors]:
+        async with db.execute(f"""SELECT m.* FROM messages m WHERE {selectable}
                 AND m.reply_to_message_id=? ORDER BY m.message_id LIMIT 3""", (*params, mid)) as cursor:
             replies = []
             for row in await cursor.fetchall():

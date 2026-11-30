@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import aiosqlite
 
@@ -67,6 +68,38 @@ class SearchIndexTests(unittest.IsolatedAsyncioTestCase):
                     queries=[query, 'проблема сервера', 'сбой приложения'])
                 self.assertEqual(hits[0].message_id, wanted)
                 self.assertEqual(len(hits), 30)
+
+    async def test_indexed_database_can_disable_maintenance_and_rebuild_after_writes(self):
+        await self.save(1, 'старый текст')
+        await self.save(2, 'устаревшая строка')
+        execute = aiosqlite.Connection.execute
+
+        def without_fts(db, sql, *args):
+            if sql.startswith('CREATE VIRTUAL TABLE temp.search_fts_probe'):
+                raise aiosqlite.OperationalError('no such module: fts5')
+            return execute(db, sql, *args)
+
+        with patch.object(aiosqlite.Connection, 'execute', without_fts):
+            await self.store.init()
+        self.assertFalse(self.store._message_search_fts_available)
+        await self.save(3, 'новая запись')
+        async with aiosqlite.connect(self.store.database_path) as db:
+            async with db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'messages_search_%'") as cursor:
+                self.assertEqual(await cursor.fetchone(), (0,))
+            await db.execute("UPDATE messages SET text='новая редакция' WHERE message_id=1")
+            await db.execute("DELETE FROM messages WHERE message_id=2")
+            await db.commit()
+        async def ids(query):
+            return {m.message_id for m in await self.store.get_search_candidates(
+                chat_id=1, before_id=10, queries=[query])}
+        self.assertEqual(await ids('новая'), {1, 3})
+        await self.store.init()
+        self.assertTrue(self.store._message_search_fts_available)
+        self.assertEqual(await ids('новая'), {1, 3})
+        self.assertEqual(await ids('старый'), set())
+        async with aiosqlite.connect(self.store.database_path) as db:
+            async with db.execute('SELECT count(*) FROM messages_search_fts') as cursor:
+                self.assertEqual(await cursor.fetchone(), (2,))
 
     async def test_distant_reply_candidate_obeys_all_source_filters(self):
         await self.save(1, 'Скинь ссылку на регламент отпусков')

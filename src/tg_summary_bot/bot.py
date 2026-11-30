@@ -1395,8 +1395,9 @@ async def create_dispatcher(
         if not is_allowed(settings, message.chat.id):
             return OperationOutcome("search", "rejected", "access_denied")
         mine = bool(SELF_SEARCH_RE.search(query))
-        if mine and not message.from_user:
-            await reply_logged(message, "Не удалось определить автора запроса. Попробуйте /search <слова>.")
+        if mine and (getattr(message, "sender_chat", None) is not None or not message.from_user
+                     or getattr(message.from_user, "is_bot", False)):
+            await reply_logged(message, "Для поиска своих сообщений отправьте запрос от личного аккаунта. Для общего поиска: /search <слова>.")
             return OperationOutcome("search", "rejected", "missing_author")
         try:
             since = datetime.now(timezone.utc) - parse_period(period) if period else None

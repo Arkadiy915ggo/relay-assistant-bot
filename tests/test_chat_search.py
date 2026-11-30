@@ -115,7 +115,7 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_link_reply_without_query_terms_can_be_delivered_as_best_source(self):
         url = 'https://example.org/p/24'
-        await self.save(1, text='Скинь ссылку на регламент отпусков')
+        await self.save(1, sender_id=8, text='Скинь ссылку на регламент отпусков')
         for mid in range(2, 6):
             await self.save(mid, text='Параллельное обсуждение')
         await self.save(6, text=url, reply_to=1)
@@ -124,15 +124,32 @@ class ChatSearchTests(unittest.IsolatedAsyncioTestCase):
             data = json.loads(kwargs['user'])
             if 'messages' not in data:
                 return '{"queries":["регламент отпусков"]}'
+            if 'где я' in data['query']:
+                self.assertEqual(data['selectable_ids'], [6])
             reply = next(m for m in data['messages'] if m['text'] == url)
             self.assertIn(reply['message_id'], data['selectable_ids'])
             self.assertIn(1, [m['message_id'] for m in reply['context']])
             return json.dumps({'matches': [{'message_id': reply['message_id'], 'quote': url}]})
 
-        message = self.message('/search ссылка на регламент отпусков')
-        await (await self.handler(model=model))(message)
-        self.assertEqual(message.answer.await_args.kwargs['reply_parameters'].message_id, 6)
-        self.assertIn(url, message.answer.await_args.args[0])
+        for fts in (True, False):
+            self.store._message_search_fts_available = fts
+            for query in ('ссылка на регламент отпусков', 'где я давал ссылку на регламент отпусков'):
+                message = self.message('/search ' + query)
+                await (await self.handler(model=model))(message)
+                self.assertEqual(message.answer.await_args.kwargs['reply_parameters'].message_id, 6)
+                self.assertIn(url, message.answer.await_args.args[0])
+
+    async def test_self_search_rejects_anonymous_and_unidentified_senders_before_model(self):
+        model = AsyncMock()
+        handler = await self.handler(model=model)
+        for sender_chat, user in [(object(), SimpleNamespace(id=7, is_bot=False)),
+                                  (None, SimpleNamespace(id=7, is_bot=True)), (None, None)]:
+            message = self.message('/search мои сообщения про отпуск')
+            message.sender_chat, message.from_user = sender_chat, user
+            await handler(message)
+            self.assertIn('личного аккаунта', message.reply.await_args.args[0])
+            message.answer.assert_not_awaited()
+        model.assert_not_awaited()
 
     async def test_deleted_source_fallback_and_denied_access(self):
         await self.save(1)

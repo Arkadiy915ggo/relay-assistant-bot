@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from tg_summary_bot.semantic_search import semantic_search, select_sources, expanded_queries
+from tg_summary_bot.semantic_search import semantic_search, select_sources, expanded_queries, excerpt
 from tg_summary_bot.storage import StoredMessage
 
 
@@ -120,6 +120,17 @@ class SemanticSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.incomplete)
             self.assertGreaterEqual(calls, 3)
             self.assertEqual([m.message_id for m in result.messages], accepted)
+
+    def test_excerpt_preserves_original_code_and_quoted_phrase_amid_prefix_noise(self):
+        for query, noise, target in [
+            ('найди ошибку E7421', 'E74210 ', 'Confirmed E7421'),
+            ('кто писал «зелёный пропуск»?', 'зелёный пропускной ', 'Выдан ЗЕЛЕНЫЙ пропуск.'),
+        ]:
+            source = noise * 600 + target
+            shown = excerpt(source, [query, noise.strip()])
+            self.assertIn(target, shown)
+            self.assertLessEqual(len(shown), 2803)
+            self.assertTrue(all(part in source for part in shown.split('\n…\n')))
 
     async def test_external_cancellation_propagates_and_unloads(self):
         started = asyncio.Event()

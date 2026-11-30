@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 
@@ -58,6 +59,22 @@ def excerpt(text: str, queries: list[str]) -> str:
     needles = {prefix(w) for q in queries for w in terms(q)}
     windows = [(start, text[start:start + 1400]) for start in range(0, len(text), 1200)]
     ranked = sorted(windows, key=lambda item: -sum(item[1].casefold().replace('ё', 'е').count(w) for w in needles))
+    original = queries[0]
+    literals = [*re.findall(r'["«]([^"»]+)["»]', original),
+                *(w for w in terms(original) if any(c.isdigit() for c in w)), original]
+    # Replacing ё preserves offsets in the original (casefolding does not).
+    normalized = text.replace('ё', 'е').replace('Ё', 'Е')
+    for literal in literals:
+        words = re.findall(r'[^\W_]+', literal.casefold().replace('ё', 'е'))
+        if not words:
+            continue
+        pattern = r'(?<![^\W_])' + r'[\W_]+'.join(map(re.escape, words)) + r'(?![^\W_])'
+        match = re.search(pattern, normalized, re.IGNORECASE)
+        if match:
+            start = max(0, min(match.start() - 250, len(text) - 1400))
+            reserved = (start, text[start:start + 1400])
+            other = [item for item in ranked if item[0] >= start + 1400 or item[0] + 1400 <= start]
+            return '\n…\n'.join(part for _, part in sorted([reserved, *other[:1]]))
     return '\n…\n'.join(part for _, part in sorted(ranked[:2]))
 
 
