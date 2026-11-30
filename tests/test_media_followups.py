@@ -294,6 +294,34 @@ class MediaFollowupTests(unittest.IsolatedAsyncioTestCase):
                 await self.follow(source)
                 model.recognize.assert_awaited_once()
 
+    async def test_plain_text_is_selected_directly_and_snapshot_survives_restart(self):
+        source = Message("Обсуждение перенесли на пятницу.\nПринеси жёлтый блокнот.")
+        source.date -= timedelta(days=30)
+        self.assertFalse(await self.call("save_regular_message", Message("Что думаешь?", reply=source)))
+        self.router.route.assert_not_awaited()
+        await self.call("save_regular_message", Message("Другая встреча будет в понедельник."))
+        with patch.object(self.store, "get_messages_since", side_effect=AssertionError("unrelated history")):
+            self.llm.complete.return_value = "Лучше прийти заранее"
+            [answer], prompt = await self.follow(source, "Как подготовиться?")
+            self.assertIn(source.text, prompt)
+            self.assertNotIn("понедельник", prompt)
+            self.router.route.assert_awaited_once_with("Как подготовиться")
+
+        source.text = "Обсуждение теперь в субботу."
+        await self.restart()
+        _, prompt = await self.follow(answer, "Какую напоминалку сделать?")
+        self.assertIn("пятницу", prompt)
+        self.assertIn("Лучше прийти заранее", prompt)
+        self.assertNotIn("субботу", prompt)
+        await self.call("ask_command", Message("/ask Перескажи", reply=source))
+        prompt = self.llm.complete.call_args.kwargs["user"]
+        self.assertIn("субботу", prompt)
+        self.assertNotIn("пятницу", prompt)
+        blocked = Message("/ask Перескажи", reply=source, topic=22)
+        calls = self.llm.complete.await_count
+        await self.call("ask_command", blocked)
+        self.assertEqual(self.llm.complete.await_count, calls)
+
     async def test_youtube_reply_is_reused_and_explicit_video_only_recognizes(self):
         source = Message("https://youtu.be/example")
         path = self.path.parent / "youtube.mp4"

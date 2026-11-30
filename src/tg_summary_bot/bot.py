@@ -1441,7 +1441,7 @@ async def create_dispatcher(
             "`/question 24h <text>` - chat with the assistant using recent context\n"
             "`/ask [period] <question>` — то же, что /question\n"
             "`/ask voice [period] <question>` — текстовый ответ и его озвучка\n"
-            "Чтобы обсудить результат, отвечайте с алиасом из `/alias list`, "
+            "Чтобы обсудить сообщение или результат распознавания, отвечайте с алиасом из `/alias list`, "
             "например: «Лис, что думаешь?». Для продолжения снова назовите бота или используйте `/ask`.\n"
             "`/voice <текст>` — озвучить текст; `/voice_type [id|reset]` — голос чата\n"
             "`/alias add <name[, name]>` - add chat names for the bot\n"
@@ -2170,16 +2170,24 @@ async def create_dispatcher(
 
         reply = message.reply_to_message
         if discussion is None and reply is not None:
+            if not same_discussion_scope(message, reply):
+                await reply_logged(message, "Это сообщение недоступно в текущей теме.")
+                return OperationOutcome("question", "rejected", "different_topic")
+            media_reply = image_payload(reply) or video_payload(reply) or audio_file_id(reply)
             try:
                 discussion = await replied_discussion(message, getattr(getattr(message, "bot", None), "id", None))
+                if discussion is None and not media_reply:
+                    source_text = (reply.text or reply.caption or "").strip()
+                    if source_text:
+                        discussion = await store.media_followups.snapshot_text(
+                            message.chat.id, discussion_topic(message), message.message_id, reply.message_id,
+                            source_text,
+                        )
             except Exception:
                 logging.exception("Discussion lookup failed chat_id=%s", message.chat.id)
                 await reply_logged(message, "Не удалось прочитать контекст сообщения. Попробуйте позже.")
                 return OperationOutcome("question", "failed", "discussion_lookup_failed")
-            if discussion is None and (
-                not same_discussion_scope(message, reply) or image_payload(reply)
-                or video_payload(reply) or audio_file_id(reply)
-            ):
+            if discussion is None and media_reply:
                 await reply_logged(message, "Для этого источника нет доступного результата распознавания.")
                 return OperationOutcome("question", "rejected", "missing_recognition")
         if reply_to_source:
@@ -2367,7 +2375,7 @@ async def create_dispatcher(
                 await reply_logged(message, "Не удалось прочитать контекст сообщения. Попробуйте позже.")
                 return True
             entities = message.entities if message.text else message.caption_entities
-            if (discussion or image_reply or video_reply or replied_youtube) and entities:
+            if (discussion or image_reply or video_reply or message_text(reply)) and entities:
                 # Mentions alone can address the general router, but a discussion
                 # requires a configured alias outside the bot's Telegram mention.
                 request = extract_addressed_request(message, bot_id=bot_id, bot_username=bot_username,

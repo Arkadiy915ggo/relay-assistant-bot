@@ -8,6 +8,8 @@ from pathlib import Path
 
 import aiosqlite
 
+TEXT_SOURCE_KIND = "Текст сообщения"
+
 
 @dataclass(frozen=True)
 class DiscussionContext:
@@ -79,8 +81,8 @@ class MediaFollowups:
                                                  (*scope, chat_id, message_id))
             else:
                 rows = await db.execute_fetchall("""SELECT post_id, result_id FROM media_discussion_posts
-                    WHERE chat_id=? AND topic_id=? AND source_id=? ORDER BY post_id DESC LIMIT 1""",
-                                                 (*scope, message_id))
+                    WHERE chat_id=? AND topic_id=? AND source_id=? AND kind<>?
+                    ORDER BY post_id DESC LIMIT 1""", (*scope, message_id, TEXT_SOURCE_KIND))
             if not rows:
                 # Recover only typed rows at the exact selected Telegram ID.
                 # Auto video notes used the original, manual video used a command.
@@ -116,3 +118,11 @@ class MediaFollowups:
                 WHERE p.chat_id=? AND p.topic_id=? AND p.result_id=? AND question IS NOT NULL
                 ORDER BY depth DESC""", (parent_id, *scope, result_id, *scope, result_id))
             return DiscussionContext(result_id, parent_id, kind, content, tuple(turns))
+
+    async def snapshot_text(self, chat_id: int, topic_id: int, request_id: int, source_id: int,
+                            text: str) -> DiscussionContext:
+        # A request fixes the text visible at the time. A later edit to the
+        # original must not change earlier branches.
+        await self.record_part(chat_id, topic_id, request_id, None,
+                               DiscussionPost(TEXT_SOURCE_KIND, text, source_id=source_id))
+        return DiscussionContext(request_id, request_id, TEXT_SOURCE_KIND, text, ())

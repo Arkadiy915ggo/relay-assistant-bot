@@ -1020,6 +1020,8 @@ The usual alias router chooses the action. A request for an opinion or a caption
 
 Reply to a new image or video (or a message with a YouTube link) with «Лис, что думаешь?». The bot recognizes that exact source when needed, sends the recognition, then answers the question. «Лис, распознай видео» or «Лис, опиши картинку» returns just the recognition. «Лис, сделай мем» runs the image meme generator if enabled.
 
+The same reply works on ordinary text, even if it is outside the question period or was never saved in chat history. Follow-up replies keep the text as it was when the discussion began.
+
 The image response format is:
 
 ```text
