@@ -98,6 +98,7 @@ class OllamaClient(LLMClient):
         unload_after_task: bool,
         num_ctx: int,
         num_predict: int,
+        think: bool | None = None,
     ) -> None:
         self.base_url = base_url
         self.model = model
@@ -106,6 +107,7 @@ class OllamaClient(LLMClient):
         self.unload_after_task = unload_after_task
         self.num_ctx = num_ctx
         self.num_predict = num_predict
+        self.think = think
         self.last_usage: dict[str, int] = {}
         self.last_metadata: dict[str, Any] = {}
 
@@ -141,6 +143,8 @@ class OllamaClient(LLMClient):
         }
         if response_format == "json":
             payload["format"] = "json"
+        if self.think is not None:
+            payload["think"] = self.think
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             try:
                 response = await client.post(
@@ -252,6 +256,7 @@ def build_llm_client(
     num_ctx: int | None = None,
     num_predict: int | None = None,
     max_output_tokens: int | None = None,
+    think: bool | None = None,
 ) -> LLMClient:
     provider = provider or settings.resolved_llm_provider
     if provider == "openai":
@@ -280,6 +285,7 @@ def build_llm_client(
             settings.ollama_unload_after_task,
             num_ctx or settings.ollama_num_ctx,
             num_predict or settings.ollama_num_predict,
+            think,
         )
     else:
         raise RuntimeError(f"Unsupported LLM provider: {provider}")

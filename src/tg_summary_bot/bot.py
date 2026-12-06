@@ -4281,6 +4281,7 @@ async def run_bot(settings: Settings) -> None:
             model=settings.transcription_format_model,
             num_ctx=settings.transcription_format_num_ctx,
             num_predict=settings.transcription_format_num_predict,
+            think=False,
         )
         if (settings.transcribe_voice or settings.video_transcribe_audio)
         and settings.transcription_format_enabled

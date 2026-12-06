@@ -1,23 +1,24 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 
 from tg_summary_bot.llm import LLMClient
 from tg_summary_bot.observability import trace, update_span_metadata
 
 
-TRANSCRIPT_FORMAT_PROMPT_VERSION = "v4-no-russian-translation"
+TRANSCRIPT_FORMAT_PROMPT_VERSION = "v6-readable-light-edit"
 
 
 TRANSCRIPT_FORMAT_SYSTEM_PROMPT = """
 Ты аккуратно форматируешь расшифровку голосового сообщения или аудиодорожки.
-Сохраняй смысл, порядок мыслей, имена, факты и формулировки автора.
+Сохраняй все существенные мысли, детали, имена, числа и порядок изложения.
 Не добавляй новые факты, выводы, заголовки от себя и краткое содержание.
-Разрешено только:
-- разбить текст на абзацы;
-- добавить простой список, если автор явно перечисляет пункты;
-- убрать явные паразитные звуки и заполнители вроде "э-э", "эм", "мм", "yyy", "um", "как бы" только когда они не несут смысла;
-- слегка поправить пунктуацию и очевидные повторы распознавания.
+Раздели текст на небольшие смысловые абзацы пустой строкой, расставь пунктуацию
+и заглавные буквы. Удали бессмысленные звуки и слова-паразиты вроде «эээ», «эм»,
+«ну», «типа» только там, где они не несут смысла, и явные повторы распознавания.
+Не сокращай содержание, не пересказывай и не превращай речь в конспект.
+Сохраняй разговорный стиль, если он не мешает чтению.
 
 Если весь текст на русском, верни только отредактированную расшифровку без заголовков.
 Не добавляй секцию «Перевод на русский» для русского текста. Запрещено переводить русский на русский.
@@ -77,7 +78,8 @@ class TranscriptFormatter:
         )
 
         user = f"""
-Отформатируй расшифровку. Не сокращай и не пересказывай текст.
+Сделай расшифровку читаемой: смысловые абзацы, пунктуация, без лишних слов-паразитов.
+Не сокращай содержание, сохрани все мысли и детали.
 Если расшифровка уже на русском, не добавляй заголовки и не добавляй перевод.
 Если расшифровка содержит польский или другой нерусский язык, добавь перевод на русский по правилам системной инструкции.
 
@@ -87,8 +89,18 @@ class TranscriptFormatter:
         formatted = await self.llm.complete(system=TRANSCRIPT_FORMAT_SYSTEM_PROMPT, user=user)
         formatted = remove_unneeded_russian_translation(text, formatted)
         if looks_non_russian(text) and not has_russian_translation(formatted):
-            return await self.translate_to_russian(text)
-        return formatted
+            formatted = await self.translate_to_russian(text)
+        if has_russian_translation(formatted):
+            header = re.search(r"(?im)^\s*\**\s*перевод\s+на\s+русский\s*\**\s*:?\s*$", formatted)
+            if header:
+                original = formatted[:header.start()].strip()
+                original = re.sub(r"(?im)^\s*\**\s*оригинал\s*\**\s*:?\s*\n?", "", original, count=1).strip()
+                safe_original = safe_formatted_transcript(text, original)
+                translation = formatted[header.end():].strip()
+                if translation:
+                    return f"**Оригинал**\n{safe_original}\n\n**Перевод на русский**\n{translation}"
+                return safe_original
+        return safe_formatted_transcript(text, formatted)
 
     @trace(name="transcript.translate", type="llm")
     async def translate_to_russian(self, transcript: str) -> str:
@@ -118,6 +130,23 @@ class TranscriptFormatter:
 
     async def unload(self) -> None:
         await self.llm.unload()
+
+
+def safe_formatted_transcript(source: str, formatted: str) -> str:
+    """Reject obvious truncation or unrelated output, not ordinary light edits."""
+    formatted = formatted.strip()
+    if not formatted:
+        return source
+    original_words = re.findall(r"\w+", source.casefold())
+    result_words = re.findall(r"\w+", formatted.casefold())
+    if not original_words or not result_words:
+        return source
+    matches = sum(block.size for block in SequenceMatcher(
+        None, original_words, result_words, autojunk=False,
+    ).get_matching_blocks())
+    if matches < len(original_words) * 0.6 or matches < len(result_words) * 0.6:
+        return source
+    return formatted
 
 
 def has_russian_translation(text: str) -> bool:
