@@ -119,7 +119,10 @@ class WorkReporter:
         if retry:
             instruction += " Предыдущая попытка превысила бюджет. Пересобери заметки из исходных данных существенно короче."
         if short:
-            instruction = "Выдели главное из подробного отчёта."
+            instruction = ("Предыдущая выжимка превысила лимит. Составь новую выжимку "
+                           "по исходному подробному отчёту, сохранив главное: "
+                           f"не более {SHORT_MAX_CHARS} символов, только целые пункты."
+                           if retry else "Выдели главное из подробного отчёта.")
         try:
             prompt = WORK_SHORT_PROMPT if short else WORK_NOTES_PROMPT if partial else WORK_REPORT_PROMPT
             result = await self.llm.complete(system=prompt, user=f"{instruction}\n\n<source>\n{text}\n</source>")
@@ -200,17 +203,38 @@ class WorkReporter:
             # Give each topic a share instead of taking only the opening of the full report.
             share = max(1, self.chunk_chars // len(sections) - 2)
             source = "\n\n".join(section[:share] for section in sections)[:self.chunk_chars]
+        fallback = SHORT_UNAVAILABLE
         try:
             async with asyncio.timeout(SHORT_TIMEOUT_SECONDS):
                 result = await self._complete(source, partial=False, short=True)
-            points = [line.strip() for line in result.splitlines() if line.strip()]
-            if (not 1 <= len(points) <= SHORT_MAX_POINTS or len(result) > SHORT_MAX_CHARS
-                    or any(not point.startswith("- ") for point in points)):
-                raise WorkReportError("invalid_short_summary")
-            return "\n".join(points)
+                points = [line.strip() for line in result.splitlines() if line.strip()]
+                if (not 1 <= len(points) <= SHORT_MAX_POINTS
+                        or any(not point.startswith("- ") or not point[2:].strip() for point in points)):
+                    raise WorkReportError("invalid_short_summary")
+                overview = "\n".join(points)
+                if len(overview) <= SHORT_MAX_CHARS:
+                    return overview
+
+                # Preserve only complete, validated points, never a clipped sentence.
+                kept: list[str] = []
+                for point in points:
+                    if len("\n".join([*kept, point])) > SHORT_MAX_CHARS:
+                        break
+                    kept.append(point)
+                if kept:
+                    fallback = "\n".join(kept)
+                logging.warning("Work report short summary over budget output_chars=%s budget=%s",
+                                len(overview), SHORT_MAX_CHARS)
+                result = await self._complete(source, partial=False, short=True, retry=True)
+                points = [line.strip() for line in result.splitlines() if line.strip()]
+                overview = "\n".join(points)
+                if (not 1 <= len(points) <= SHORT_MAX_POINTS or len(overview) > SHORT_MAX_CHARS
+                        or any(not point.startswith("- ") or not point[2:].strip() for point in points)):
+                    raise WorkReportError("invalid_short_summary")
+                return overview
         except Exception as exc:
             logging.warning("Work report short summary unavailable error_type=%s", type(exc).__name__)
-            return SHORT_UNAVAILABLE
+            return fallback
 
     async def _summarize_topic(self, messages: list[StoredMessage]) -> str:
         chunks = split_report_text(_render_messages(messages), self.chunk_chars)
