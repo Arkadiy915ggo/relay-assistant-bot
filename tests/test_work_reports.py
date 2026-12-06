@@ -493,6 +493,23 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("## Коротко\n\n- Главное.", pending["markdown"])
         self.assertIn("Полный отчёт.", pending["markdown"])
 
+    async def test_overview_retry_failure_still_delivers_full_report(self):
+        for mid in (1, 2):
+            await self.save(mid)
+        first = "- " + "А" * 248
+        oversized = "\n".join([first, "- " + "Б" * 248, "- " + "В" * 246])
+        self.assertEqual(len(oversized), 750)
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=["Полный отчёт.", oversized, RuntimeError()]))
+        self.worker.reporter = WorkReporter(llm, 1000)
+        with self.assertLogs(level="WARNING"):
+            await self.tick(NOW)
+        self.bot.send_document.assert_awaited_once()
+        path = self.root / "reports/1/work-report-2026-11-13-2.md"
+        report = path.read_text()
+        self.assertIn("## Коротко\n\n" + first, report)
+        self.assertIn("Полный отчёт.", report)
+        self.assertEqual((await self.worker.store.state(1, NOW))["cursor_id"], 2)
+
     async def test_local_write_failure_keeps_outbox_without_upload(self):
         await self.save(1)
         await self.save(2)
@@ -518,6 +535,35 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReporterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_oversized_overview_retries_within_budget(self):
+        oversized = "\n".join(["- " + "А" * 248, "- " + "Б" * 248, "- " + "В" * 246])
+        self.assertEqual(len(oversized), 750)
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=[oversized, "- Главное решение."]))
+        with self.assertLogs(level="WARNING"):
+            result = await WorkReporter(llm, 1000)._short_summary(["Подробный отчёт."])
+        self.assertEqual(result, "- Главное решение.")
+        self.assertEqual(llm.complete.await_count, 2)
+        retry = llm.complete.await_args.kwargs["user"]
+        self.assertIn("Предыдущая выжимка превысила лимит", retry)
+        self.assertIn(oversized, retry)
+
+    async def test_oversized_overview_fallback_uses_only_complete_original_points(self):
+        first = "- " + "А" * 248
+        second = "- " + "Б" * 248
+        oversized = "\n".join([first, second, "- " + "В" * 246])
+        for retry in (RuntimeError(), "- " + "Г" * 600, "Не список."):
+            with self.subTest(retry=retry), self.assertLogs(level="WARNING"):
+                llm = SimpleNamespace(complete=AsyncMock(side_effect=[oversized, retry]))
+                result = await WorkReporter(llm, 1000)._short_summary(["Подробный отчёт."])
+                self.assertEqual(result, first)
+                self.assertLessEqual(len(result), 500)
+
+    async def test_oversized_single_point_has_no_safe_fallback(self):
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=["- " + "А" * 600, RuntimeError()]))
+        with self.assertLogs(level="WARNING"):
+            result = await WorkReporter(llm, 1000)._short_summary(["Подробный отчёт."])
+        self.assertIn("Короткая выжимка недоступна", result)
+
     async def test_oversized_notes_retry_original_source_then_render_final_report(self):
         from tg_summary_bot.work_reports import WORK_NOTES_PROMPT, WORK_REPORT_PROMPT, WORK_SHORT_PROMPT
         llm = SimpleNamespace(complete=AsyncMock(side_effect=[
