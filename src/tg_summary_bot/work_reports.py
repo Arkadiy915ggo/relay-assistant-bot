@@ -119,7 +119,8 @@ class WorkReporter:
         if retry:
             instruction += " Предыдущая попытка превысила бюджет. Пересобери заметки из исходных данных существенно короче."
         if short:
-            instruction = ("Предыдущая выжимка превысила лимит. Сократи её, сохранив главное: "
+            instruction = ("Предыдущая выжимка превысила лимит. Составь новую выжимку "
+                           "по исходному подробному отчёту, сохранив главное: "
                            f"не более {SHORT_MAX_CHARS} символов, только целые пункты."
                            if retry else "Выдели главное из подробного отчёта.")
         try:
@@ -224,7 +225,7 @@ class WorkReporter:
                     fallback = "\n".join(kept)
                 logging.warning("Work report short summary over budget output_chars=%s budget=%s",
                                 len(overview), SHORT_MAX_CHARS)
-                result = await self._complete(overview, partial=False, short=True, retry=True)
+                result = await self._complete(source, partial=False, short=True, retry=True)
                 points = [line.strip() for line in result.splitlines() if line.strip()]
                 overview = "\n".join(points)
                 if (not 1 <= len(points) <= SHORT_MAX_POINTS or len(overview) > SHORT_MAX_CHARS

@@ -545,7 +545,23 @@ class ReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(llm.complete.await_count, 2)
         retry = llm.complete.await_args.kwargs["user"]
         self.assertIn("Предыдущая выжимка превысила лимит", retry)
-        self.assertIn(oversized, retry)
+        self.assertNotIn(oversized, retry)
+        retry_source = retry.split("<source>\n", 1)[1].rsplit("\n</source>", 1)[0]
+        self.assertEqual(retry_source, "Подробный отчёт.")
+
+    async def test_oversized_overview_retry_never_exceeds_chunk_chars(self):
+        oversized = "- " + "x" * 2000
+        llm = SimpleNamespace(complete=AsyncMock(side_effect=[oversized, "- Главное решение."]))
+        with self.assertLogs(level="WARNING"):
+            result = await WorkReporter(llm, 1000)._short_summary(["Подробный отчёт."])
+        self.assertEqual(result, "- Главное решение.")
+        sources = [
+            call.kwargs["user"].split("<source>\n", 1)[1].rsplit("\n</source>", 1)[0]
+            for call in llm.complete.call_args_list
+        ]
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(sources[0], sources[1])
+        self.assertTrue(all(len(source) <= 1000 for source in sources))
 
     async def test_oversized_overview_fallback_uses_only_complete_original_points(self):
         first = "- " + "А" * 248

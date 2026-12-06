@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 
 from tg_summary_bot.llm import LLMClient
@@ -90,17 +92,18 @@ class TranscriptFormatter:
         formatted = remove_unneeded_russian_translation(text, formatted)
         if looks_non_russian(text) and not has_russian_translation(formatted):
             formatted = await self.translate_to_russian(text)
-        if has_russian_translation(formatted):
-            header = re.search(r"(?im)^\s*\**\s*перевод\s+на\s+русский\s*\**\s*:?\s*$", formatted)
-            if header:
-                original = formatted[:header.start()].strip()
-                original = re.sub(r"(?im)^\s*\**\s*оригинал\s*\**\s*:?\s*\n?", "", original, count=1).strip()
-                safe_original = safe_formatted_transcript(text, original)
-                translation = formatted[header.end():].strip()
-                if translation:
-                    return f"**Оригинал**\n{safe_original}\n\n**Перевод на русский**\n{translation}"
-                return safe_original
-        return safe_formatted_transcript(text, formatted)
+        sections = split_translation_sections(formatted)
+        if sections is not None:
+            original, translation = sections
+            safe_original = await safe_formatted_transcript_async(text, original)
+            if safe_original != original:
+                # Never attach a translation to an original that failed validation:
+                # the model may have shortened both sections together.
+                return text
+            if translation:
+                return f"**Оригинал**\n{original}\n\n**Перевод на русский**\n{translation}"
+            return original
+        return await safe_formatted_transcript_async(text, formatted)
 
     @trace(name="transcript.translate", type="llm")
     async def translate_to_russian(self, transcript: str) -> str:
@@ -132,38 +135,111 @@ class TranscriptFormatter:
         await self.llm.unload()
 
 
+COMPARISON_FILLERS = {
+    "э", "ээ", "эээ", "ээээ", "эм", "м", "мм", "ммм", "ну", "типа",
+    "um", "uh", "erm", "hmm", "mmm", "yyy",
+}
+
+
+def comparison_words(text: str) -> list[str]:
+    """Remove permitted fillers before a linear-time content comparison."""
+    return [word for word in re.findall(r"\w+", text.casefold())
+            if word not in COMPARISON_FILLERS]
+
+
+def without_consecutive_repeats(words: list[str]) -> list[str]:
+    deduplicated: list[str] = []
+    for word in words:
+        if not deduplicated or word != deduplicated[-1]:
+            deduplicated.append(word)
+    return deduplicated
+
+
+def has_sufficient_sequence_overlap(original: list[str], result: list[str]) -> bool:
+    if not original or not result:
+        return False
+    matches = sum(block.size for block in SequenceMatcher(
+        None, original, result, autojunk=False,
+    ).get_matching_blocks())
+    return matches >= len(original) * 0.6 and matches >= len(result) * 0.6
+
+
+def has_safe_deduplicated_overlap(original: list[str], result: list[str]) -> bool:
+    if not original or not result:
+        return False
+    # This fallback is only for deletion-only stutter cleanup. Per-token counts
+    # block both new words and repeated insertions of words already present.
+    original_counts = Counter(original)
+    result_counts = Counter(result)
+    if any(result_counts[word] > original_counts[word] for word in result_counts):
+        return False
+    # After consecutive deduplication every remaining token must still be there
+    # in exactly the same order: no truncation, substitution, or reordering.
+    return (without_consecutive_repeats(original)
+            == without_consecutive_repeats(result))
+
+
+def is_safe_formatted_transcript(source: str, formatted: str) -> bool:
+    """Accept light edits while preserving token order and the source tail."""
+    candidate = formatted.strip()
+    if not candidate:
+        return False
+    original_words = comparison_words(source)
+    result_words = comparison_words(candidate)
+    return (has_sufficient_sequence_overlap(original_words, result_words)
+            or has_safe_deduplicated_overlap(original_words, result_words))
+
+
 def safe_formatted_transcript(source: str, formatted: str) -> str:
     """Reject obvious truncation or unrelated output, not ordinary light edits."""
-    formatted = formatted.strip()
-    if not formatted:
-        return source
-    original_words = re.findall(r"\w+", source.casefold())
-    result_words = re.findall(r"\w+", formatted.casefold())
-    if not original_words or not result_words:
-        return source
-    matches = sum(block.size for block in SequenceMatcher(
-        None, original_words, result_words, autojunk=False,
-    ).get_matching_blocks())
-    if matches < len(original_words) * 0.6 or matches < len(result_words) * 0.6:
-        return source
-    return formatted
+    candidate = formatted.strip()
+    return candidate if is_safe_formatted_transcript(source, candidate) else source
+
+
+async def safe_formatted_transcript_async(source: str, formatted: str) -> str:
+    # SequenceMatcher preserves word order but can be expensive on repetitive
+    # tokens. Keep that CPU work out of the bot event loop and shared GPU waiters.
+    return await asyncio.to_thread(safe_formatted_transcript, source, formatted)
+
+
+def normalized_heading(line: str) -> str:
+    heading = line.strip()
+    heading = re.sub(r"^#{1,6}(?:\s+|$)", "", heading)
+    heading = re.sub(r"\s+#+\s*$", "", heading)
+    heading = heading.replace("**", "").replace("__", "").replace("*", "").replace("_", "")
+    return re.sub(r"\s+", " ", heading.strip().rstrip(":").strip()).casefold()
+
+
+def find_heading(text: str, title: str) -> re.Match[str] | None:
+    for match in re.finditer(r"(?m)^[^\n]*$", text):
+        if normalized_heading(match.group(0)) == title:
+            return match
+    return None
+
+
+def split_translation_sections(text: str) -> tuple[str, str] | None:
+    header = find_heading(text, "перевод на русский")
+    if header is None:
+        return None
+    original = text[:header.start()].strip()
+    original_header = find_heading(original, "оригинал")
+    if original_header is not None and not original[:original_header.start()].strip():
+        original = original[original_header.end():].strip()
+    return original, text[header.end():].strip()
 
 
 def has_russian_translation(text: str) -> bool:
-    return "перевод на русский" in text.lower()
+    return find_heading(text, "перевод на русский") is not None
 
 
 def remove_unneeded_russian_translation(source: str, formatted: str) -> str:
-    if not looks_mostly_russian(source) or not has_russian_translation(formatted):
+    if not looks_mostly_russian(source):
         return formatted
-
-    translation_header = re.search(r"(?im)^\s*\**\s*перевод\s+на\s+русский\s*\**\s*:?\s*$", formatted)
-    if not translation_header:
+    sections = split_translation_sections(formatted)
+    if sections is None:
         return formatted
-
-    cleaned = formatted[: translation_header.start()].strip()
-    cleaned = re.sub(r"(?im)^\s*\**\s*оригинал\s*\**\s*:?\s*\n?", "", cleaned, count=1).strip()
-    return cleaned or source.strip()
+    original, _ = sections
+    return original or source.strip()
 
 
 def looks_non_russian(text: str) -> bool:
