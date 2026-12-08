@@ -405,6 +405,92 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.tick(NOW)
         self.bot.send_document.assert_awaited_once()
 
+    async def test_manual_report_runs_early_and_skips_new_scheduled_batch(self):
+        early = NOW.replace(hour=12)
+        self.clock.return_value = early
+        await self.save(1, at=early - timedelta(minutes=1))
+        await self.save(2, at=early - timedelta(minutes=1))
+        result = await self.worker.run_manual(1, early)
+        self.assertEqual(result.status, "delivered")
+        self.assertTrue(result.consumes_today)
+        self.assertEqual(self.bot.send_document.await_count, 1)
+
+        await self.save(3, at=NOW - timedelta(minutes=1))
+        await self.save(4, at=NOW - timedelta(minutes=1))
+        await self.tick(NOW)
+        self.assertEqual(self.bot.send_document.await_count, 1)
+        self.reporter.summarize.assert_awaited_once()
+
+        await self.tick(NOW + timedelta(days=1))
+        self.assertEqual(self.bot.send_document.await_count, 2)
+        self.assertEqual([m.message_id for m in self.reporter.summarize.call_args.args[0]], [3, 4])
+
+    async def test_manual_insufficient_messages_preserves_scheduled_check(self):
+        early = NOW.replace(hour=12)
+        self.clock.return_value = early
+        await self.save(1, at=early - timedelta(minutes=1))
+        result = await self.worker.run_manual(1, early)
+        self.assertEqual(result.status, "insufficient_messages")
+        self.assertEqual((result.messages, result.minimum), (1, 2))
+        self.assertEqual((await self.worker.store.state(1, early))["checked_day"], "")
+        self.bot.send_document.assert_not_awaited()
+
+        await self.save(2, at=NOW - timedelta(minutes=1))
+        await self.tick(NOW)
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual([m.message_id for m in self.reporter.summarize.call_args.args[0]], [1, 2])
+
+    async def test_manual_does_not_bypass_already_checked_day(self):
+        await self.save(1)
+        await self.tick(NOW)  # The scheduled insufficient check consumes this day.
+        await self.save(2)
+        result = await self.worker.run_manual(1, NOW + timedelta(minutes=1))
+        self.assertEqual(result.status, "already_checked")
+        self.reporter.summarize.assert_not_awaited()
+        self.bot.send_document.assert_not_awaited()
+
+    async def test_manual_and_scheduled_passes_share_chat_lock(self):
+        early = NOW.replace(hour=12)
+        self.clock.return_value = early
+        await self.save(1, at=early - timedelta(minutes=1))
+        await self.save(2, at=early - timedelta(minutes=1))
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_summary(messages):
+            started.set()
+            await release.wait()
+            return "## Отчет"
+
+        self.reporter.summarize.side_effect = blocking_summary
+        task = asyncio.create_task(self.worker.run_manual(1, early))
+        await asyncio.wait_for(started.wait(), 2)
+        await self.tick(early)
+        self.assertEqual(self.reporter.summarize.await_count, 1)
+        duplicate = await self.worker.run_manual(1, early)
+        self.assertEqual(duplicate.status, "busy")
+        release.set()
+        result = await task
+        self.assertEqual(result.status, "delivered")
+        self.bot.send_document.assert_awaited_once()
+
+    async def test_manual_respects_pending_upload_retry_throttle(self):
+        await self.save(1)
+        await self.save(2)
+        self.bot.send_document.side_effect = RuntimeError("uncertain upload")
+        await self.tick(NOW)
+        self.bot.send_document.side_effect = None
+
+        self.clock.return_value = NOW + timedelta(minutes=30)
+        result = await self.worker.run_manual(1, NOW + timedelta(minutes=30))
+        self.assertEqual(result.status, "retry_pending")
+        self.assertEqual(self.bot.send_document.await_count, 1)
+        self.clock.return_value = NOW + timedelta(hours=1)
+        result = await self.worker.run_manual(1, NOW + timedelta(hours=1))
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(self.bot.send_document.await_count, 2)
+        self.reporter.summarize.assert_awaited_once()
+
     async def test_timeout_preserves_cursor_and_does_not_block_other_chats(self):
         for chat_id in (1, 2):
             await self.save(1, chat_id=chat_id)

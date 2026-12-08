@@ -12,6 +12,7 @@ from aiogram.filters import CommandObject
 
 from tg_summary_bot.bot import create_dispatcher
 from tg_summary_bot.storage import MessageStore
+from tg_summary_bot.work_reports import WorkReportRunResult
 from tg_summary_bot.work_tasks import WorkTaskCreator, WorkTaskResult, _history_context
 
 
@@ -293,3 +294,41 @@ class WorkTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Не удалось сохранить ID", text)
             self.assertIn("Повторная отправка", text)
             self.assertIn("и закреплена" if pinned else "не закреплена", text)
+
+    async def test_manual_report_handler_is_independent_and_reports_common_rules(self):
+        settings = SimpleNamespace(
+            work_tasks_enabled=False, work_task_chat_ids=set(),
+            work_reports_enabled=True, work_report_chat_ids={-1001}, allowed_chat_ids={-1001},
+        )
+        now = datetime.now(timezone.utc)
+        worker = SimpleNamespace(
+            clock=lambda: now,
+            run_manual=AsyncMock(return_value=WorkReportRunResult(
+                "insufficient_messages", messages=105, minimum=200,
+            )),
+        )
+        dp = await create_dispatcher(
+            settings, self.store, None, None, None, None, None, None, None, None, None,
+            self.lock, None, work_report_worker=worker,
+        )
+        handler = next(h.callback for h in dp.message.handlers if h.callback.__name__ == "create_command")
+        command = CommandObject(prefix="/", command="create", args="report")
+        with patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock) as reply:
+            await handler(self.message, command)
+        worker.run_manual.assert_awaited_once_with(-1001, now)
+        text = reply.await_args.args[1]
+        self.assertIn("105 из 200", text)
+        self.assertIn("плановая проверка сохранена", text)
+
+        worker.run_manual.return_value = WorkReportRunResult("delivered", consumes_today=True)
+        with patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock) as reply:
+            await handler(self.message, command)
+        self.assertIn("по таймеру сегодня запущен не будет", reply.await_args.args[1])
+
+        settings.allowed_chat_ids = {-999}
+        await handler(self.message, command)
+        self.assertEqual(worker.run_manual.await_count, 2)
+        settings.allowed_chat_ids = {-1001}
+        settings.work_reports_enabled = False
+        await handler(self.message, command)
+        self.assertEqual(worker.run_manual.await_count, 2)

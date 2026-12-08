@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -387,6 +388,15 @@ def log_report_worker_failure(task: asyncio.Task[None]) -> None:
         logging.error("Work report worker stopped error_type=%s", type(error).__name__)
 
 
+@dataclass(frozen=True)
+class WorkReportRunResult:
+    status: str
+    messages: int = 0
+    minimum: int = 0
+    report_day: str = ""
+    consumes_today: bool = False
+
+
 class WorkReportWorker:
     def __init__(self, *, settings: Settings, store: MessageStore, reporter: WorkReporter,
                  bot: Bot, gpu_lock: asyncio.Lock,
@@ -397,6 +407,7 @@ class WorkReportWorker:
         self.bot = bot
         self.gpu_lock = gpu_lock
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._chat_locks: dict[int, asyncio.Lock] = {}
 
     async def run(self) -> None:
         await self.store.init()
@@ -413,14 +424,33 @@ class WorkReportWorker:
                 continue
             try:
                 async with asyncio.timeout(self.settings.work_report_timeout_seconds):
-                    await self._chat(chat_id, now)
+                    result = await self._run_chat(chat_id, now, manual=False)
+                if result.status == "busy":
+                    logging.info("Work report scheduled pass deferred chat_id=%s reason=busy", chat_id)
             except Exception as exc:  # Do not log private model responses or credentials.
                 logging.warning("Work report failed chat_id=%s error_type=%s reason=%s",
                                 chat_id, type(exc).__name__,
                                 exc.reason if isinstance(exc, WorkReportError) else
                                 "timeout" if isinstance(exc, TimeoutError) else "unexpected_error")
 
-    async def _chat(self, chat_id: int, now: datetime) -> None:
+    async def run_manual(self, chat_id: int, now: datetime) -> WorkReportRunResult:
+        """Run one ordinary worker pass early without bypassing its durable daily rules."""
+        if (not self.settings.work_reports_enabled
+                or chat_id not in self.settings.work_report_chat_ids
+                or (self.settings.allowed_chat_ids and chat_id not in self.settings.allowed_chat_ids)):
+            return WorkReportRunResult("disabled")
+        now = now.astimezone(timezone.utc)
+        async with asyncio.timeout(self.settings.work_report_timeout_seconds):
+            return await self._run_chat(chat_id, now, manual=True)
+
+    async def _run_chat(self, chat_id: int, now: datetime, *, manual: bool) -> WorkReportRunResult:
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        if lock.locked():
+            return WorkReportRunResult("busy")
+        async with lock:
+            return await self._chat(chat_id, now, manual=manual)
+
+    async def _chat(self, chat_id: int, now: datetime, *, manual: bool) -> WorkReportRunResult:
         local = now.astimezone(ZoneInfo(self.settings.work_report_timezone))
         day = local.date().isoformat()
         state = await self.store.state(
@@ -430,33 +460,42 @@ class WorkReportWorker:
         pending = await self.store.pending(chat_id)
         if pending is None:
             if state["batch_end_id"] is None:
-                if local.hour < self.settings.work_report_hour or state["checked_day"] >= day:
-                    return
+                if state["checked_day"] >= day:
+                    return WorkReportRunResult("already_checked")
+                if not manual and local.hour < self.settings.work_report_hour:
+                    return WorkReportRunResult("scheduled_wait")
                 messages = await self.store.messages(chat_id, state, now,
                                                       self.settings.work_report_max_messages)
                 minimum = self.settings.work_report_chat_min_messages.get(
                     chat_id, self.settings.work_report_min_messages)
                 if len(messages) < minimum:
-                    await self.store.checked(chat_id, day)
-                    logging.info("Work report skipped chat_id=%s messages=%s minimum=%s", chat_id, len(messages), minimum)
-                    return
+                    # An early manual check must not cancel the later scheduled check.
+                    if not manual:
+                        await self.store.checked(chat_id, day)
+                    logging.info("Work report skipped chat_id=%s messages=%s minimum=%s manual=%s",
+                                 chat_id, len(messages), minimum, manual)
+                    return WorkReportRunResult(
+                        "insufficient_messages", messages=len(messages), minimum=minimum,
+                    )
                 await self.store.admit_batch(chat_id, day, messages[-1].message_id)
-                logging.info("Work report batch admitted chat_id=%s day=%s messages=%s first_id=%s last_id=%s",
-                             chat_id, day, len(messages), messages[0].message_id, messages[-1].message_id)
+                logging.info("Work report batch admitted chat_id=%s day=%s messages=%s first_id=%s last_id=%s manual=%s",
+                             chat_id, day, len(messages), messages[0].message_id, messages[-1].message_id, manual)
                 state = await self.store.state(chat_id, now)
             # Resume the frozen daily range, including a short final document.
             # A failed generation is attempted once per day at the same cursor;
             # successful delivery advances it, admitting the next part immediately.
             if state["attempted_cursor"] == state["cursor_id"] and state["attempted_day"] >= day:
-                return
-            if local.hour < self.settings.work_report_hour:
-                return
+                return WorkReportRunResult("generation_attempted")
+            if not manual and local.hour < self.settings.work_report_hour:
+                return WorkReportRunResult("scheduled_wait")
             messages = await self.store.messages(chat_id, state, now,
                                                   self.settings.work_report_messages_per_document)
             if not messages:
                 # Sources may have been deleted since the daily range was frozen.
                 await self.store.delivered(chat_id, state["batch_end_id"])
-                return
+                return WorkReportRunResult(
+                    "empty", report_day=state["batch_day"], consumes_today=state["batch_day"] == day,
+                )
             await self.store.generation_attempted(chat_id, day)
             report_day = state["batch_day"]
             logging.info("Work report document admitted chat_id=%s day=%s messages=%s first_id=%s last_id=%s provider=%s",
@@ -485,7 +524,10 @@ class WorkReportWorker:
         retry_now = self.clock().astimezone(timezone.utc)
         if (pending["last_attempt"]
                 and retry_now - datetime.fromisoformat(pending["last_attempt"]) < timedelta(hours=1)):
-            return
+            return WorkReportRunResult(
+                "retry_pending", report_day=pending["report_day"],
+                consumes_today=pending["report_day"] == day,
+            )
         path = (self.settings.work_report_output_dir / str(chat_id)
                 / f"work-report-{pending['report_day']}-{pending['end_id']}.md")
         await asyncio.to_thread(save_report, path, pending["markdown"])
@@ -495,3 +537,7 @@ class WorkReportWorker:
                                      caption=f"Рабочий отчет за {pending['report_day']}")
         await self.store.delivered(chat_id, pending["end_id"])
         logging.info("Work report delivered chat_id=%s end_id=%s", chat_id, pending["end_id"])
+        return WorkReportRunResult(
+            "delivered", report_day=pending["report_day"],
+            consumes_today=pending["report_day"] == day,
+        )
