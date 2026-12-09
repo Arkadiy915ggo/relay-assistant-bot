@@ -66,7 +66,9 @@ from tg_summary_bot.transcriber import FasterWhisperTranscriber
 from tg_summary_bot.transcript_formatter import TranscriptFormatter
 from tg_summary_bot.video_recognizer import VideoRecognizer
 from tg_summary_bot.web_search import WikipediaSearchClient, format_wiki_results
-from tg_summary_bot.work_reports import WorkReporter, WorkReportWorker, log_report_worker_failure
+from tg_summary_bot.work_reports import (
+    WorkReporter, WorkReportRunResult, WorkReportWorker, log_report_worker_failure,
+)
 from tg_summary_bot.work_tasks import MAX_INPUT_CHARS, InsufficientTaskContext, WorkTaskCreator
 from tg_summary_bot.youtube import (
     YouTubeDownloadError,
@@ -1420,6 +1422,66 @@ async def create_dispatcher(
             and is_allowed(settings, chat_id)
         )
 
+    manual_report_tasks: dict[int, asyncio.Task[None]] = {}
+
+    async def reply_manual_report_result(message: Message, result: WorkReportRunResult) -> None:
+        if result.status == "delivered":
+            text = "Рабочий отчёт отправлен."
+            if result.consumes_today:
+                text += " Новый отчёт по таймеру сегодня запущен не будет."
+            await reply_logged(message, text)
+        elif result.status == "insufficient_messages":
+            await reply_logged(
+                message,
+                f"Пока недостаточно сообщений для рабочего отчёта: {result.messages} из {result.minimum}. "
+                "Отчёт не запущен, плановая проверка сохранена.",
+            )
+        elif result.status == "already_checked":
+            await reply_logged(message, "Сегодняшняя проверка рабочего отчёта уже выполнена. "
+                               "Следующий новый отчёт можно будет запустить завтра.")
+        elif result.status == "generation_attempted":
+            await reply_logged(message, "Сегодня уже была попытка создать этот рабочий отчёт. "
+                               "Повторная генерация возможна завтра.")
+        elif result.status == "retry_pending":
+            await reply_logged(message, "Рабочий отчёт уже создан и ожидает повторной отправки. "
+                               "Новый запуск не требуется.")
+        elif result.status == "busy":
+            await reply_logged(message, "Рабочий отчёт уже создаётся или отправляется. "
+                               "Повторный запуск не требуется.")
+        elif result.status == "empty":
+            await reply_logged(message, "В зафиксированном диапазоне не осталось сообщений. "
+                               "Состояние отчёта обновлено.")
+
+    async def run_manual_report(message: Message) -> None:
+        assert work_report_worker is not None
+        try:
+            result = await work_report_worker.run_manual(
+                message.chat.id, work_report_worker.clock(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.warning("Manual work report failed chat_id=%s error_type=%s",
+                            message.chat.id, type(exc).__name__)
+            await reply_logged(message, "Не удалось создать рабочий отчёт. "
+                               "Состояние и уже подготовленный файл сохранены по общим правилам.")
+            return
+        await reply_manual_report_result(message, result)
+
+    def manual_report_done(chat_id: int, task: asyncio.Task[None]) -> None:
+        if manual_report_tasks.get(chat_id) is task:
+            manual_report_tasks.pop(chat_id, None)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logging.error("Manual work report task failed chat_id=%s error_type=%s",
+                          chat_id, type(error).__name__)
+
+    @dp.shutdown()
+    async def stop_manual_report_tasks() -> None:
+        tasks = list(manual_report_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def create_usage(chat_id: int) -> str:
         lines = []
         if work_tasks_allowed(chat_id):
@@ -1445,42 +1507,18 @@ async def create_dispatcher(
                 await reply_logged(message, f"Использование:\n{usage}")
                 return
             assert work_report_worker is not None
-            try:
-                result = await work_report_worker.run_manual(
-                    message.chat.id, work_report_worker.clock(),
-                )
-            except Exception as exc:
-                logging.warning("Manual work report failed chat_id=%s error_type=%s",
-                                message.chat.id, type(exc).__name__)
-                await reply_logged(message, "Не удалось создать рабочий отчёт. "
-                                   "Состояние и уже подготовленный файл сохранены по общим правилам.")
-                return
-            if result.status == "delivered":
-                text = "Рабочий отчёт отправлен."
-                if result.consumes_today:
-                    text += " Новый отчёт по таймеру сегодня запущен не будет."
-                await reply_logged(message, text)
-            elif result.status == "insufficient_messages":
-                await reply_logged(
-                    message,
-                    f"Пока недостаточно сообщений для рабочего отчёта: {result.messages} из {result.minimum}. "
-                    "Отчёт не запущен, плановая проверка сохранена.",
-                )
-            elif result.status == "already_checked":
-                await reply_logged(message, "Сегодняшняя проверка рабочего отчёта уже выполнена. "
-                                   "Следующий новый отчёт можно будет запустить завтра.")
-            elif result.status == "generation_attempted":
-                await reply_logged(message, "Сегодня уже была попытка создать этот рабочий отчёт. "
-                                   "Повторная генерация возможна завтра.")
-            elif result.status == "retry_pending":
-                await reply_logged(message, "Рабочий отчёт уже создан и ожидает повторной отправки. "
-                                   "Новый запуск не требуется.")
-            elif result.status == "busy":
+            existing = manual_report_tasks.get(message.chat.id)
+            if existing is not None and not existing.done():
                 await reply_logged(message, "Рабочий отчёт уже создаётся или отправляется. "
                                    "Повторный запуск не требуется.")
-            elif result.status == "empty":
-                await reply_logged(message, "В зафиксированном диапазоне не осталось сообщений. "
-                                   "Состояние отчёта обновлено.")
+                return
+            await reply_logged(message, "Запускаю рабочий отчёт по общим правилам. "
+                               "Результат сообщу отдельным сообщением.")
+            task = asyncio.create_task(run_manual_report(message), context=Context())
+            manual_report_tasks[message.chat.id] = task
+            task.add_done_callback(
+                lambda done: manual_report_done(message.chat.id, done),
+            )
             return
 
         if not work_tasks_allowed(message.chat.id):
@@ -4396,6 +4434,9 @@ async def run_bot(settings: Settings) -> None:
         )
         if settings.work_reports_enabled and settings.work_report_chat_ids else None
     )
+    if report_worker is not None:
+        # Commands must never race the background worker's schema initialization.
+        await report_worker.initialize()
 
     dp = await create_dispatcher(
         settings,

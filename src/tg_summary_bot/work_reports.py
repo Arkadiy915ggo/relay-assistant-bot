@@ -409,8 +409,11 @@ class WorkReportWorker:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._chat_locks: dict[int, asyncio.Lock] = {}
 
-    async def run(self) -> None:
+    async def initialize(self) -> None:
         await self.store.init()
+
+    async def run(self) -> None:
+        await self.initialize()
         while True:
             await self.tick(self.clock())
             await asyncio.sleep(60)
@@ -448,6 +451,9 @@ class WorkReportWorker:
         if lock.locked():
             return WorkReportRunResult("busy")
         async with lock:
+            # A scheduled tick snapshot can be stale after earlier slow chats.
+            # Refresh it only after this chat is serialized against manual passes.
+            now = self.clock().astimezone(timezone.utc)
             return await self._chat(chat_id, now, manual=manual)
 
     async def _chat(self, chat_id: int, now: datetime, *, manual: bool) -> WorkReportRunResult:
@@ -493,8 +499,10 @@ class WorkReportWorker:
             if not messages:
                 # Sources may have been deleted since the daily range was frozen.
                 await self.store.delivered(chat_id, state["batch_end_id"])
+                delivered_state = await self.store.state(chat_id, now)
                 return WorkReportRunResult(
-                    "empty", report_day=state["batch_day"], consumes_today=state["batch_day"] == day,
+                    "empty", report_day=state["batch_day"],
+                    consumes_today=delivered_state["checked_day"] >= day,
                 )
             await self.store.generation_attempted(chat_id, day)
             report_day = state["batch_day"]
@@ -526,7 +534,7 @@ class WorkReportWorker:
                 and retry_now - datetime.fromisoformat(pending["last_attempt"]) < timedelta(hours=1)):
             return WorkReportRunResult(
                 "retry_pending", report_day=pending["report_day"],
-                consumes_today=pending["report_day"] == day,
+                consumes_today=state["checked_day"] >= day,
             )
         path = (self.settings.work_report_output_dir / str(chat_id)
                 / f"work-report-{pending['report_day']}-{pending['end_id']}.md")
@@ -537,7 +545,8 @@ class WorkReportWorker:
                                      caption=f"Рабочий отчет за {pending['report_day']}")
         await self.store.delivered(chat_id, pending["end_id"])
         logging.info("Work report delivered chat_id=%s end_id=%s", chat_id, pending["end_id"])
+        delivered_state = await self.store.state(chat_id, now)
         return WorkReportRunResult(
             "delivered", report_day=pending["report_day"],
-            consumes_today=pending["report_day"] == day,
+            consumes_today=delivered_state["checked_day"] >= day,
         )
