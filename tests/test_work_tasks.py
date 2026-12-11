@@ -8,10 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram import Dispatcher
 from aiogram.filters import CommandObject
 
 from tg_summary_bot.bot import create_dispatcher
 from tg_summary_bot.storage import MessageStore
+from tg_summary_bot.work_reports import WorkReportRunResult
 from tg_summary_bot.work_tasks import WorkTaskCreator, WorkTaskResult, _history_context
 
 
@@ -293,3 +295,150 @@ class WorkTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Не удалось сохранить ID", text)
             self.assertIn("Повторная отправка", text)
             self.assertIn("и закреплена" if pinned else "не закреплена", text)
+
+    async def test_manual_report_handler_is_independent_and_reports_common_rules(self):
+        settings = SimpleNamespace(
+            work_tasks_enabled=False, work_task_chat_ids=set(),
+            work_reports_enabled=True, work_report_chat_ids={-1001}, allowed_chat_ids={-1001},
+        )
+        now = datetime.now(timezone.utc)
+        worker = SimpleNamespace(
+            clock=lambda: now,
+            run_manual=AsyncMock(return_value=WorkReportRunResult(
+                "insufficient_messages", messages=105, minimum=200,
+            )),
+        )
+        dp = await create_dispatcher(
+            settings, self.store, None, None, None, None, None, None, None, None, None,
+            self.lock, None, work_report_worker=worker,
+        )
+        handler = next(h.callback for h in dp.message.handlers if h.callback.__name__ == "create_command")
+        command = CommandObject(prefix="/", command="create", args="report")
+        real_create_task = asyncio.create_task
+
+        async def invoke():
+            tasks = []
+
+            def capture(coroutine, **kwargs):
+                task = real_create_task(coroutine, **kwargs)
+                tasks.append(task)
+                return task
+
+            with patch("tg_summary_bot.bot.asyncio.create_task", side_effect=capture):
+                await handler(self.message, command)
+                await asyncio.gather(*tasks)
+
+        with patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock) as reply:
+            await invoke()
+        worker.run_manual.assert_awaited_once_with(-1001, now)
+        text = reply.await_args.args[1]
+        self.assertIn("105 из 200", text)
+        self.assertIn("плановая проверка сохранена", text)
+
+        worker.run_manual.return_value = WorkReportRunResult("delivered", consumes_today=True)
+        with patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock) as reply:
+            await invoke()
+        self.assertIn("по таймеру сегодня запущен не будет", reply.await_args.args[1])
+
+        settings.allowed_chat_ids = {-999}
+        await invoke()
+        self.assertEqual(worker.run_manual.await_count, 2)
+        settings.allowed_chat_ids = {-1001}
+        settings.work_reports_enabled = False
+        await invoke()
+        self.assertEqual(worker.run_manual.await_count, 2)
+
+    async def test_manual_report_does_not_hold_chat_update_lock(self):
+        settings = SimpleNamespace(
+            work_tasks_enabled=False, work_task_chat_ids=set(),
+            work_reports_enabled=True, work_report_chat_ids={-1001}, allowed_chat_ids={-1001},
+        )
+        now = datetime.now(timezone.utc)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_report(chat_id, _now):
+            started.set()
+            await release.wait()
+            return WorkReportRunResult("delivered", consumes_today=True)
+
+        worker = SimpleNamespace(clock=lambda: now, run_manual=AsyncMock(side_effect=slow_report))
+        dp = await create_dispatcher(
+            settings, self.store, None, None, None, None, None, None, None, None, None,
+            self.lock, None, work_report_worker=worker,
+        )
+        handler = next(h.callback for h in dp.message.handlers if h.callback.__name__ == "create_command")
+        command = CommandObject(prefix="/", command="create", args="report")
+        next_update_ran = asyncio.Event()
+
+        async def process(_dispatcher, _bot, update, **_kwargs):
+            if update.message.message_id == self.message.message_id:
+                await handler(self.message, command)
+            else:
+                next_update_ran.set()
+
+        first_update = SimpleNamespace(message=self.message, channel_post=None)
+        second_message = SimpleNamespace(chat=self.message.chat, message_id=self.message.message_id + 1)
+        second_update = SimpleNamespace(message=second_message, channel_post=None)
+        transport = SimpleNamespace(id=1)
+        real_create_task = asyncio.create_task
+        background = []
+
+        def capture(coroutine, **kwargs):
+            task = real_create_task(coroutine, **kwargs)
+            background.append(task)
+            return task
+
+        with patch.object(Dispatcher, "_process_update", new=process), \
+             patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock), \
+             patch("tg_summary_bot.bot.asyncio.create_task", side_effect=capture):
+            first = real_create_task(dp._process_update(transport, first_update))
+            await asyncio.wait_for(first, 1)
+            await asyncio.wait_for(started.wait(), 1)
+            second = real_create_task(dp._process_update(transport, second_update))
+            await asyncio.wait_for(second, 1)
+            self.assertTrue(next_update_ran.is_set())
+            self.assertFalse(release.is_set())
+            release.set()
+            await asyncio.gather(*background)
+        await dp.emit_shutdown()
+
+    async def test_manual_report_shutdown_cancels_background_task(self):
+        settings = SimpleNamespace(
+            work_tasks_enabled=False, work_task_chat_ids=set(),
+            work_reports_enabled=True, work_report_chat_ids={-1001}, allowed_chat_ids={-1001},
+        )
+        now = datetime.now(timezone.utc)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def slow_report(chat_id, _now):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        worker = SimpleNamespace(clock=lambda: now, run_manual=AsyncMock(side_effect=slow_report))
+        dp = await create_dispatcher(
+            settings, self.store, None, None, None, None, None, None, None, None, None,
+            self.lock, None, work_report_worker=worker,
+        )
+        handler = next(h.callback for h in dp.message.handlers if h.callback.__name__ == "create_command")
+        command = CommandObject(prefix="/", command="create", args="report")
+        real_create_task = asyncio.create_task
+        background = []
+
+        def capture(coroutine, **kwargs):
+            task = real_create_task(coroutine, **kwargs)
+            background.append(task)
+            return task
+
+        with patch("tg_summary_bot.bot.reply_logged", new_callable=AsyncMock), \
+             patch("tg_summary_bot.bot.asyncio.create_task", side_effect=capture):
+            await handler(self.message, command)
+            await asyncio.wait_for(started.wait(), 1)
+            await dp.emit_shutdown()
+            await asyncio.gather(*background, return_exceptions=True)
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(all(task.done() for task in background))

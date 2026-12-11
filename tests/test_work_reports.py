@@ -405,6 +405,148 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.tick(NOW)
         self.bot.send_document.assert_awaited_once()
 
+    async def test_manual_report_runs_early_and_skips_new_scheduled_batch(self):
+        early = NOW.replace(hour=12)
+        self.clock.return_value = early
+        await self.save(1, at=early - timedelta(minutes=1))
+        await self.save(2, at=early - timedelta(minutes=1))
+        result = await self.worker.run_manual(1, early)
+        self.assertEqual(result.status, "delivered")
+        self.assertTrue(result.consumes_today)
+        self.assertEqual(self.bot.send_document.await_count, 1)
+
+        await self.save(3, at=NOW - timedelta(minutes=1))
+        await self.save(4, at=NOW - timedelta(minutes=1))
+        await self.tick(NOW)
+        self.assertEqual(self.bot.send_document.await_count, 1)
+        self.reporter.summarize.assert_awaited_once()
+
+        await self.tick(NOW + timedelta(days=1))
+        self.assertEqual(self.bot.send_document.await_count, 2)
+        self.assertEqual([m.message_id for m in self.reporter.summarize.call_args.args[0]], [3, 4])
+
+    async def test_manual_insufficient_messages_preserves_scheduled_check(self):
+        early = NOW.replace(hour=12)
+        self.clock.return_value = early
+        await self.save(1, at=early - timedelta(minutes=1))
+        result = await self.worker.run_manual(1, early)
+        self.assertEqual(result.status, "insufficient_messages")
+        self.assertEqual((result.messages, result.minimum), (1, 2))
+        self.assertEqual((await self.worker.store.state(1, early))["checked_day"], "")
+        self.bot.send_document.assert_not_awaited()
+
+        await self.save(2, at=NOW - timedelta(minutes=1))
+        await self.tick(NOW)
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual([m.message_id for m in self.reporter.summarize.call_args.args[0]], [1, 2])
+
+    async def test_manual_does_not_bypass_already_checked_day(self):
+        await self.save(1)
+        await self.tick(NOW)  # The scheduled insufficient check consumes this day.
+        await self.save(2)
+        result = await self.worker.run_manual(1, NOW + timedelta(minutes=1))
+        self.assertEqual(result.status, "already_checked")
+        self.reporter.summarize.assert_not_awaited()
+        self.bot.send_document.assert_not_awaited()
+
+    async def test_manual_and_scheduled_passes_share_chat_lock(self):
+        early = NOW.replace(hour=12)
+        self.clock.return_value = early
+        await self.save(1, at=early - timedelta(minutes=1))
+        await self.save(2, at=early - timedelta(minutes=1))
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_summary(messages):
+            started.set()
+            await release.wait()
+            return "## Отчет"
+
+        self.reporter.summarize.side_effect = blocking_summary
+        task = asyncio.create_task(self.worker.run_manual(1, early))
+        await asyncio.wait_for(started.wait(), 2)
+        await self.tick(early)
+        self.assertEqual(self.reporter.summarize.await_count, 1)
+        duplicate = await self.worker.run_manual(1, early)
+        self.assertEqual(duplicate.status, "busy")
+        release.set()
+        result = await task
+        self.assertEqual(result.status, "delivered")
+        self.bot.send_document.assert_awaited_once()
+
+    async def test_manual_respects_pending_upload_retry_throttle(self):
+        await self.save(1)
+        await self.save(2)
+        self.bot.send_document.side_effect = RuntimeError("uncertain upload")
+        await self.tick(NOW)
+        self.bot.send_document.side_effect = None
+
+        self.clock.return_value = NOW + timedelta(minutes=30)
+        result = await self.worker.run_manual(1, NOW + timedelta(minutes=30))
+        self.assertEqual(result.status, "retry_pending")
+        self.assertEqual(self.bot.send_document.await_count, 1)
+        self.clock.return_value = NOW + timedelta(hours=1)
+        result = await self.worker.run_manual(1, NOW + timedelta(hours=1))
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(self.bot.send_document.await_count, 2)
+        self.reporter.summarize.assert_awaited_once()
+
+    async def test_scheduled_tick_uses_fresh_time_after_earlier_slow_chat(self):
+        for chat_id in (1, 2):
+            for mid in (1, 2):
+                await self.save(mid, chat_id=chat_id)
+        self.worker = self.make_worker(work_report_chat_ids={1, 2}, work_report_messages_per_document=2)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def summarize(messages):
+            if messages[0].chat_id == 1:
+                first_started.set()
+                await release_first.wait()
+            return "## Отчет"
+
+        self.reporter.summarize.side_effect = summarize
+        task = asyncio.create_task(self.worker.tick(NOW))
+        await asyncio.wait_for(first_started.wait(), 2)
+
+        later = NOW + timedelta(minutes=30)
+        await self.save(3, chat_id=2, at=later)
+        await self.save(4, chat_id=2, at=later)
+        self.clock.return_value = later
+        manual = await self.worker.run_manual(2, later)
+        self.assertEqual(manual.status, "delivered")
+        self.assertEqual((await self.worker.store.state(2, later))["cursor_id"], 2)
+
+        release_first.set()
+        await task
+        second_chat_calls = [call.args[0] for call in self.reporter.summarize.call_args_list
+                             if call.args[0][0].chat_id == 2]
+        self.assertEqual([[m.message_id for m in messages] for messages in second_chat_calls], [[1, 2], [3, 4]])
+        self.assertEqual((await self.worker.store.state(2, later))["cursor_id"], 4)
+        self.assertIsNone(await self.worker.store.pending(2))
+        self.assertEqual(self.bot.send_document.await_count, 3)
+
+    async def test_manual_old_batch_result_reflects_today_checked_state(self):
+        for mid in range(1, 5):
+            await self.save(mid)
+        self.worker = self.make_worker(work_report_messages_per_document=2)
+        await self.tick(NOW)
+        self.assertEqual((await self.worker.store.state(1, NOW))["cursor_id"], 2)
+
+        tomorrow = NOW + timedelta(days=1)
+        self.clock.return_value = tomorrow
+        result = await self.worker.run_manual(1, tomorrow)
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(result.report_day, "2026-11-13")
+        self.assertTrue(result.consumes_today)
+        self.assertEqual((await self.worker.store.state(1, tomorrow))["checked_day"], "2026-11-14")
+
+        await self.save(5, at=tomorrow)
+        await self.save(6, at=tomorrow)
+        await self.tick(tomorrow + timedelta(minutes=1))
+        self.assertEqual(self.reporter.summarize.await_count, 2)
+        self.assertEqual(self.bot.send_document.await_count, 2)
+
     async def test_timeout_preserves_cursor_and_does_not_block_other_chats(self):
         for chat_id in (1, 2):
             await self.save(1, chat_id=chat_id)
@@ -532,6 +674,53 @@ class WorkReportWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.worker.store.state(1, NOW))["cursor_id"], 0)
         self.assertIsNone(await self.worker.store.pending(1))
         self.bot.send_document.assert_not_awaited()
+
+    async def test_run_bot_initializes_report_schema_before_dispatcher_and_polling(self):
+        database = self.root / "startup.sqlite3"
+        environment = {
+            "TELEGRAM_BOT_TOKEN": "fake",
+            "DATABASE_PATH": str(database),
+            "WORK_REPORTS_ENABLED": "true",
+            "WORK_REPORT_CHAT_IDS": "1",
+            "WORK_REPORT_PROVIDER": "openai",
+            "OPENAI_API_KEY": "fake",
+            "MEMORY_ENABLED": "false",
+            "AUTONOMOUS_JOKES_ENABLED": "false",
+        }
+        with patch.dict(os.environ, environment, clear=True), patch("tg_summary_bot.config.load_dotenv"):
+            config = load_settings()
+
+        def schema_ready():
+            if not database.exists():
+                return False
+            with sqlite3.connect(database) as db:
+                names = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('work_report_state', 'work_report_outbox')"
+                )}
+            return names == {"work_report_state", "work_report_outbox"}
+
+        checks = []
+
+        async def polling(*args, **kwargs):
+            checks.append(("polling", schema_ready()))
+
+        dispatcher = SimpleNamespace(start_polling=AsyncMock(side_effect=polling))
+
+        async def create(*args, **kwargs):
+            checks.append(("dispatcher", schema_ready()))
+            return dispatcher
+
+        fake_bot = SimpleNamespace(session=SimpleNamespace(middleware=Mock()))
+        fake_llm = SimpleNamespace(complete=AsyncMock(), unload=AsyncMock(), model="fake")
+        from tg_summary_bot.bot import run_bot
+        with patch("tg_summary_bot.bot.Bot", return_value=fake_bot), \
+             patch("tg_summary_bot.bot.cached_bot_identity", new=AsyncMock(return_value=(1, "bot", "Bot"))), \
+             patch("tg_summary_bot.bot.refresh_recovered_casino_leaderboards", new=AsyncMock()), \
+             patch("tg_summary_bot.bot.build_llm_client", return_value=fake_llm), \
+             patch("tg_summary_bot.bot.create_dispatcher", new=create):
+            await run_bot(config)
+        self.assertEqual(checks, [("dispatcher", True), ("polling", True)])
 
 
 class ReporterTests(unittest.IsolatedAsyncioTestCase):

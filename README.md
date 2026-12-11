@@ -1448,6 +1448,30 @@ WORK_REPORT_OUTPUT_DIR=data/work_reports
   retention/deletion is configured. Selecting a remote provider sends the chosen
   chats' message text to that provider: get appropriate workplace consent first.
 
+### Manual scheduled report: `/create report`
+
+In an enabled work-report chat, `/create report` schedules one ordinary report-worker
+pass in the background, including before the configured hour, and immediately
+acknowledges the request. The final status arrives as a separate reply, so generation
+and document upload do not hold the same chat's update lock. It uses the same provider,
+initial start ID, source cursor, message threshold, bounded batches, generated
+outbox and Telegram delivery rules as the timer.
+
+- With enough new messages, the command admits and processes the current day's
+  range. The timer will not admit a second new range that day. Already generated
+  split documents and pending uploads still continue through the normal worker.
+- With too few messages, the command replies with the current and required counts
+  and does **not** consume the scheduled daily check. A later timer can still run.
+- A successful earlier check, a generation attempt already made that day, and the
+  durable one-hour upload retry throttle are not bypassed.
+- Manual and scheduled passes share a per-chat lock, so they cannot generate or
+  deliver the same report concurrently. The command processes at most one document
+  per invocation, just like one worker pass. Background manual tasks are cancelled
+  and joined during dispatcher shutdown; durable generation/outbox state retains
+  the existing recovery behavior.
+- Each scheduled chat pass refreshes its source-selection time after acquiring the
+  chat lock, so an earlier slow chat cannot hide newer parts of another chat's batch.
+
 ### Work tasks: `/create task`
 
 Enable tasks independently of daily reports. To use both in the same chat,

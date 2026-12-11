@@ -66,7 +66,9 @@ from tg_summary_bot.transcriber import FasterWhisperTranscriber
 from tg_summary_bot.transcript_formatter import TranscriptFormatter
 from tg_summary_bot.video_recognizer import VideoRecognizer
 from tg_summary_bot.web_search import WikipediaSearchClient, format_wiki_results
-from tg_summary_bot.work_reports import WorkReporter, WorkReportWorker, log_report_worker_failure
+from tg_summary_bot.work_reports import (
+    WorkReporter, WorkReportRunResult, WorkReportWorker, log_report_worker_failure,
+)
 from tg_summary_bot.work_tasks import MAX_INPUT_CHARS, InsufficientTaskContext, WorkTaskCreator
 from tg_summary_bot.youtube import (
     YouTubeDownloadError,
@@ -1121,6 +1123,7 @@ async def create_dispatcher(
     speech_synthesizer: SpeechSynthesizer | None = None,
     voice_registry: VoiceRegistry | None = None,
     work_task_creator: WorkTaskCreator | None = None,
+    work_report_worker: WorkReportWorker | None = None,
 ) -> Dispatcher:
     dp = ChatOrderedDispatcher()
     swear_chats = profanity_chats(settings)
@@ -1411,17 +1414,120 @@ async def create_dispatcher(
             and is_allowed(settings, chat_id)
         )
 
+    def work_reports_allowed(chat_id: int) -> bool:
+        return (
+            work_report_worker is not None
+            and settings.work_reports_enabled
+            and chat_id in settings.work_report_chat_ids
+            and is_allowed(settings, chat_id)
+        )
+
+    manual_report_tasks: dict[int, asyncio.Task[None]] = {}
+
+    async def reply_manual_report_result(message: Message, result: WorkReportRunResult) -> None:
+        if result.status == "delivered":
+            text = "Рабочий отчёт отправлен."
+            if result.consumes_today:
+                text += " Новый отчёт по таймеру сегодня запущен не будет."
+            await reply_logged(message, text)
+        elif result.status == "insufficient_messages":
+            await reply_logged(
+                message,
+                f"Пока недостаточно сообщений для рабочего отчёта: {result.messages} из {result.minimum}. "
+                "Отчёт не запущен, плановая проверка сохранена.",
+            )
+        elif result.status == "already_checked":
+            await reply_logged(message, "Сегодняшняя проверка рабочего отчёта уже выполнена. "
+                               "Следующий новый отчёт можно будет запустить завтра.")
+        elif result.status == "generation_attempted":
+            await reply_logged(message, "Сегодня уже была попытка создать этот рабочий отчёт. "
+                               "Повторная генерация возможна завтра.")
+        elif result.status == "retry_pending":
+            await reply_logged(message, "Рабочий отчёт уже создан и ожидает повторной отправки. "
+                               "Новый запуск не требуется.")
+        elif result.status == "busy":
+            await reply_logged(message, "Рабочий отчёт уже создаётся или отправляется. "
+                               "Повторный запуск не требуется.")
+        elif result.status == "empty":
+            await reply_logged(message, "В зафиксированном диапазоне не осталось сообщений. "
+                               "Состояние отчёта обновлено.")
+
+    async def run_manual_report(message: Message) -> None:
+        assert work_report_worker is not None
+        try:
+            result = await work_report_worker.run_manual(
+                message.chat.id, work_report_worker.clock(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.warning("Manual work report failed chat_id=%s error_type=%s",
+                            message.chat.id, type(exc).__name__)
+            await reply_logged(message, "Не удалось создать рабочий отчёт. "
+                               "Состояние и уже подготовленный файл сохранены по общим правилам.")
+            return
+        await reply_manual_report_result(message, result)
+
+    def manual_report_done(chat_id: int, task: asyncio.Task[None]) -> None:
+        if manual_report_tasks.get(chat_id) is task:
+            manual_report_tasks.pop(chat_id, None)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logging.error("Manual work report task failed chat_id=%s error_type=%s",
+                          chat_id, type(error).__name__)
+
+    @dp.shutdown()
+    async def stop_manual_report_tasks() -> None:
+        tasks = list(manual_report_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def create_usage(chat_id: int) -> str:
+        lines = []
+        if work_tasks_allowed(chat_id):
+            lines.append("`/create task <что сделать>` или `/create task` в ответ на сообщение с описанием")
+        if work_reports_allowed(chat_id):
+            lines.append("`/create report` — запустить рабочий отчёт сейчас по общим правилам")
+        return "\n".join(lines)
+
     @dp.message(Command("create"))
     async def create_command(message: Message, command: CommandObject) -> None:
-        if not work_tasks_allowed(message.chat.id):
+        usage = create_usage(message.chat.id)
+        if not usage:
             return
         args = (command.args or "").split(maxsplit=1)
+        action = args[0].casefold() if args else ""
+        if action not in {"task", "report"}:
+            await reply_logged(message, f"Использование:\n{usage}")
+            return
+        if action == "report":
+            if not work_reports_allowed(message.chat.id):
+                return
+            if len(args) > 1:
+                await reply_logged(message, f"Использование:\n{usage}")
+                return
+            assert work_report_worker is not None
+            existing = manual_report_tasks.get(message.chat.id)
+            if existing is not None and not existing.done():
+                await reply_logged(message, "Рабочий отчёт уже создаётся или отправляется. "
+                                   "Повторный запуск не требуется.")
+                return
+            await reply_logged(message, "Запускаю рабочий отчёт по общим правилам. "
+                               "Результат сообщу отдельным сообщением.")
+            task = asyncio.create_task(run_manual_report(message), context=Context())
+            manual_report_tasks[message.chat.id] = task
+            task.add_done_callback(
+                lambda done: manual_report_done(message.chat.id, done),
+            )
+            return
+
+        if not work_tasks_allowed(message.chat.id):
+            return
         request = args[1].strip() if len(args) > 1 else ""
         source = message.reply_to_message
         reply = (source.text or source.caption or "").strip() if source else ""
-        if not args or args[0].casefold() != "task" or not (request or reply):
-            await reply_logged(message, "Использование: `/create task <что сделать>` "
-                               "или `/create task` в ответ на сообщение с описанием.")
+        if not (request or reply):
+            await reply_logged(message, f"Использование:\n{usage}")
             return
         if len(request) > MAX_INPUT_CHARS:
             await reply_logged(message, f"Описание задачи должно быть не длиннее {MAX_INPUT_CHARS} символов.")
@@ -1466,6 +1572,10 @@ async def create_dispatcher(
             "`/create task <описание>` — создать, отправить и закрепить задачу\n"
             if work_tasks_allowed(message.chat.id) else ""
         )
+        work_report_help = (
+            "`/create report` — запустить рабочий отчёт сейчас по общим правилам\n"
+            if work_reports_allowed(message.chat.id) else ""
+        )
         swears_help = "`/swears` — дружеская сводка крепких слов\n" if message.chat.id in swear_chats else ""
         await answer_logged(
             message,
@@ -1477,6 +1587,7 @@ async def create_dispatcher(
             "`/summary today` - today in UTC\n"
             "`/search [period] <слова>` — найти сообщение в этом чате\n"
             f"{work_task_help}"
+            f"{work_report_help}"
             f"{swears_help}"
             "`/balance` - your joke points in this chat\n"
             "`/top` - top joke points in this chat\n"
@@ -4311,6 +4422,21 @@ async def run_bot(settings: Settings) -> None:
         WorkTaskCreator.from_settings(settings, store, gpu_lock)
         if settings.work_tasks_enabled and settings.work_task_chat_ids else None
     )
+    report_worker = (
+        WorkReportWorker(
+            settings=settings, store=store, bot=bot, gpu_lock=gpu_lock,
+            reporter=WorkReporter(build_llm_client(
+                settings, provider=settings.work_report_provider,
+                model=settings.work_report_model or None,
+                num_predict=settings.work_report_max_output_tokens,
+                max_output_tokens=settings.work_report_max_output_tokens,
+            ), settings.work_report_chunk_chars),
+        )
+        if settings.work_reports_enabled and settings.work_report_chat_ids else None
+    )
+    if report_worker is not None:
+        # Commands must never race the background worker's schema initialization.
+        await report_worker.initialize()
 
     dp = await create_dispatcher(
         settings,
@@ -4328,6 +4454,7 @@ async def run_bot(settings: Settings) -> None:
         intent_router,
         joke_selector,
         work_task_creator=work_task_creator,
+        work_report_worker=report_worker,
     )
 
     logging.info("Bot started with LLM provider: %s", settings.resolved_llm_provider)
@@ -4337,16 +4464,7 @@ async def run_bot(settings: Settings) -> None:
     profanity_task = (
         asyncio.create_task(ProfanityBoardWorker(store.profanity, bot, swear_chats).run()) if swear_chats else None
     )
-    if settings.work_reports_enabled and settings.work_report_chat_ids:
-        report_worker = WorkReportWorker(
-            settings=settings, store=store, bot=bot, gpu_lock=gpu_lock,
-            reporter=WorkReporter(build_llm_client(
-                settings, provider=settings.work_report_provider,
-                model=settings.work_report_model or None,
-                num_predict=settings.work_report_max_output_tokens,
-                max_output_tokens=settings.work_report_max_output_tokens,
-            ), settings.work_report_chunk_chars),
-        )
+    if report_worker is not None:
         report_task = asyncio.create_task(report_worker.run())
         report_task.add_done_callback(log_report_worker_failure)
     if settings.autonomous_jokes_enabled:
